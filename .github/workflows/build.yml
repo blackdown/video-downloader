@@ -47,7 +47,7 @@ jobs:
       - name: Get ffmpeg
         run: |
           python -c "import build_exe; build_exe.download_ffmpeg()"
-          Add-Content $env:GITHUB_PATH "$PWD\bundle\ffmpeg"
+          Add-Content $env:GITHUB_PATH (Resolve-Path bundle\ffmpeg-*).Path
       - run: python -m pytest -q -rs --tb=short tests
       - name: Build
         if: ${{ !cancelled() }}

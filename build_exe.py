@@ -15,6 +15,10 @@ DIST_DIR = PROJECT_DIR / "dist"
 BUILD_DIR = PROJECT_DIR / "build"
 BUNDLE_DIR = PROJECT_DIR / "bundle"  # For external tools
 
+# Stable release branch, with its latest fixes. BtbN removes old branches in time,
+# so raise this if the download stops working: https://github.com/BtbN/FFmpeg-Builds/releases
+FFMPEG_VERSION = "9.1"
+
 
 def run_command(cmd, description):
     """Run a command and check for errors."""
@@ -31,7 +35,7 @@ def run_command(cmd, description):
 
 def download_ffmpeg():
     """Download ffmpeg if not present."""
-    ffmpeg_dir = BUNDLE_DIR / "ffmpeg"
+    ffmpeg_dir = BUNDLE_DIR / f"ffmpeg-{FFMPEG_VERSION}"  # A new version gets a new download
     ffmpeg_exe = ffmpeg_dir / "ffmpeg.exe"
 
     if ffmpeg_exe.exists():
@@ -41,15 +45,20 @@ def download_ffmpeg():
     print("  Downloading ffmpeg...")
     ffmpeg_dir.mkdir(parents=True, exist_ok=True)
 
-    # Download from gyan.dev (reliable Windows builds)
+    import urllib.error
     import urllib.request
     import zipfile
 
-    url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+    url = ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+           f"ffmpeg-n{FFMPEG_VERSION}-latest-win64-gpl-{FFMPEG_VERSION}.zip")
     zip_path = BUNDLE_DIR / "ffmpeg.zip"
 
     print(f"  Downloading from {url}...")
-    urllib.request.urlretrieve(url, zip_path)
+    try:
+        urllib.request.urlretrieve(url, zip_path)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"  ERROR: could not download ffmpeg {FFMPEG_VERSION} ({e}). "
+                 "If it is no longer offered, raise FFMPEG_VERSION in build_exe.py")
 
     print("  Extracting...")
     with zipfile.ZipFile(zip_path, 'r') as zf:

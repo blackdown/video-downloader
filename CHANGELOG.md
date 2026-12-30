@@ -21,6 +21,7 @@
 - **Default save folder** set to the current user's `Videos` folder
 
 ### Changed
+- The Windows app includes the stable ffmpeg 9.1 instead of a nightly build
 - The Windows build includes the files playwright-stealth needs and no longer compresses the bundled yt-dlp, which could damage it
 - `browser-cookie3` and `cryptography` are no longer needed
 - **Max quality now means the highest resolution**. It used to prefer H.264, which usually meant 1080p on YouTube. Tick **Prefer H.264 + AAC** for the old preference
