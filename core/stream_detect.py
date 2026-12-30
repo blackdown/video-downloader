@@ -9,7 +9,7 @@ about the browser itself, which is handled by browser_detect.
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, NamedTuple, Optional, Set
 from urllib.parse import parse_qsl, urldefrag, urlencode, urljoin, urlsplit
 
 from .detector import VideoSource, VimeoDetector
@@ -31,6 +31,16 @@ HOST_LABELS = (
 )
 
 
+# A number at the start of a title: "1.2 Boxes", "03 - Boxes" or "4) Boxes"
+LEADING_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)[.):]?[\s–-]+(?=\S)")
+
+
+class Lesson(NamedTuple):
+    """An entry in a course's menu."""
+    position: int   # Counting from 1 down the whole menu
+    title: str
+
+
 @dataclass
 class DetectedVideo:
     """A video found on a page, with what is needed to download it."""
@@ -42,11 +52,12 @@ class DetectedVideo:
     referer: Optional[str] = None     # Page the video host expects to be asked from
     audio_url: Optional[str] = None   # Separate audio to mux in
     video_only: bool = False          # No audio could be found for it
+    lesson: Optional[Lesson] = None   # Which lesson it belongs to, if the page has several
 
     @property
     def filename(self) -> Optional[str]:
-        """Name to save as. Embeds have a title of their own, which yt-dlp uses."""
-        return None if self.kind == "embed" else self.title
+        """Name to save as. Without a lesson name, yt-dlp knows an embed's title best."""
+        return None if self.kind == "embed" and not self.lesson else self.title
 
 
 def stream_key(url: str) -> str:
@@ -99,25 +110,32 @@ class StreamCollector:
         self._probe = probe
         self._find_master = master_finder
         self._by_key: Dict[str, DetectedVideo] = {}
-        self._good_titles: Set[int] = set()   # ids of videos named after their lesson
+        self._embed_referer: Optional[str] = None  # Page that embedded the last player
         self._children: Set[str] = set()      # Parts of a video we already know about
         self._unsorted: Dict[str, DetectedVideo] = {}  # Playlists for one track or quality
 
-    def add_document(self, url: str, title: Optional[str] = None, specific: bool = False,
+    @property
+    def count(self) -> int:
+        """How many different videos there seem to be so far."""
+        return len(self.videos) + sum(1 for key in self._unsorted if key not in self._children)
+
+    def add_document(self, url: str, title: Optional[str] = None, lesson: Optional[Lesson] = None,
                      referer: Optional[str] = None) -> None:
         """A page or frame was opened: is it a Vimeo or YouTube video?"""
         embed = parse_embed(url)
         if not embed:
             return
+        if referer:
+            self._embed_referer = referer
         source = embed.source.value
         if embed.source == VideoSource.YOUTUBE:
             url = f"https://www.youtube.com/watch?v={embed.video_id}"
         self._add(f"{source}:{embed.video_id}", DetectedVideo(
-            url, source, "embed", title, referer=referer), specific)
+            url, source, "embed", title, referer=referer, lesson=lesson))
 
     def add_response(self, url: str, content_type: str, resource_type: str,
                      read_body: Callable[[], Optional[str]], title: Optional[str] = None,
-                     specific: bool = False, referer: Optional[str] = None,
+                     lesson: Optional[Lesson] = None, referer: Optional[str] = None,
                      frame_url: str = "") -> None:
         """
         A file was fetched: is it a video?
@@ -125,33 +143,52 @@ class StreamCollector:
         Args:
             resource_type: The browser's reason for fetching it. "media" means a
                            video or audio element asked for it directly.
-            specific: The title belongs to this video and not just to the page
+            lesson: The lesson that was open, if the page has a menu of them
             frame_url: The page or frame that asked for it
         """
-        if not url.startswith(("http://", "https://")) or parse_embed(frame_url):
-            return  # The embed itself is already listed
+        if not url.startswith(("http://", "https://")):
+            return
+        if parse_embed(frame_url):
+            # Listed when it opened, but a player can also be told to change video
+            self._check_embed(url, read_body, title, lesson)
+            return
 
         path = urlsplit(url).path.lower()
         content_type = content_type.lower()
         source = next((label for host, label in HOST_LABELS if host in urlsplit(url).netloc), "generic")
-        video = DetectedVideo(url, source, "HLS", title, referer=referer)
+        video = DetectedVideo(url, source, "HLS", title, referer=referer, lesson=lesson)
         key = stream_key(url)
 
         if path.endswith(".m3u8") or "mpegurl" in content_type or "/api/playlist/master/" in path:
-            self._add_hls(key, video, read_body, specific)
+            self._add_hls(key, video, read_body)
         elif path.endswith(".mpd") or "dash+xml" in content_type:
-            self._add_dash(key, video, read_body, specific)
+            self._add_dash(key, video, read_body)
         elif resource_type == "media" and key not in self._children and "mp2t" not in content_type and (
                 content_type.startswith("video/")
                 or (path.endswith(VIDEO_EXTENSIONS) and not content_type.startswith("audio/"))):
             video.kind = "MP4" if not path.endswith(".webm") else "WebM"
-            self._add(key, video, specific)
+            self._add(key, video)
 
-    def _add_hls(self, key: str, video: DetectedVideo, read_body, specific: bool) -> None:
+    def _check_embed(self, url: str, read_body, title: Optional[str], lesson: Optional[Lesson]) -> None:
+        """See whether a Vimeo or YouTube player has loaded a different video."""
+        vimeo = re.search(r"player\.vimeo\.com/video/(\d+)/config", url)
+        if vimeo:
+            video_hash = dict(parse_qsl(urlsplit(url).query)).get("h")
+            self.add_document(f"https://player.vimeo.com/video/{vimeo.group(1)}"
+                              + (f"?h={video_hash}" if video_hash else ""), title, lesson,
+                              referer=self._embed_referer)
+        elif "/youtubei/v1/player" in url:
+            video = re.search(r'"videoDetails":\s*\{\s*"videoId":\s*"([\w-]{11})"', read_body() or "")
+            if video:
+                self.add_document(f"https://www.youtube.com/watch?v={video.group(1)}", title, lesson)
+
+    def _add_hls(self, key: str, video: DetectedVideo, read_body) -> None:
         if key in self._by_key:
-            self._add(key, video, specific)
+            self._add(key, video)
             return
         if key in self._unsorted:
+            self.activity += 1
+            self._unsorted[key].lesson = self._unsorted[key].lesson or video.lesson
             return
         text = read_body()
         if not text or "#EXTM3U" not in text[:50]:
@@ -162,12 +199,14 @@ class StreamCollector:
                 if _is_audio_only_master(text):
                     return
                 video.quality = _best_height(re.findall(r"RESOLUTION=(\d+)x(\d+)", text))
-                self._add(key, video, specific)
+                self._add(key, video)
                 return
         # One quality or track. Its master may still turn up, so decide at the end.
         self._unsorted[key] = video
+        if key not in self._children:
+            self.activity += 1
 
-    def _add_dash(self, key: str, video: DetectedVideo, read_body, specific: bool) -> None:
+    def _add_dash(self, key: str, video: DetectedVideo, read_body) -> None:
         text = "" if key in self._by_key else read_body() or ""
         kinds = set(re.findall(r'(?:mimeType|contentType)="(\w+)', text))
         if "audio" in kinds and "video" not in kinds:
@@ -176,27 +215,51 @@ class StreamCollector:
         sizes = [(w.group(1), h.group(1)) for tag in re.findall(r"<Representation[^>]*>", text)
                  if (w := re.search(r'\bwidth="(\d+)"', tag)) and (h := re.search(r'\bheight="(\d+)"', tag))]
         video.quality = _best_height(sizes)
-        self._add(key, video, specific)
+        self._add(key, video)
 
-    def _add(self, key: str, video: DetectedVideo, specific: bool = False) -> None:
+    def _add(self, key: str, video: DetectedVideo) -> None:
         self.activity += 1
         known = self._by_key.get(key)
         if known:
             # Usually seen first when the page loads, then again under its own name
-            if specific and video.title and id(known) not in self._good_titles:
-                known.title = None
-                known.title = self._unique_title(video.title)
-                self._good_titles.add(id(known))
-                self._changed(known)
+            if video.lesson and not known.lesson:
+                self.set_lesson(known, video.lesson)
             return
 
         video.referer = urldefrag(video.referer).url if video.referer else None
-        video.title = self._unique_title(video.title)
-        if specific:
-            self._good_titles.add(id(video))
+        video.title = self._unique_title(video.lesson.title if video.lesson else video.title)
         self._by_key[key] = video
         self.videos.append(video)
         self._changed(video)
+
+    def set_lesson(self, video: DetectedVideo, lesson: Lesson) -> None:
+        """Name a video after its lesson."""
+        video.lesson = lesson
+        self._rename(video, lesson.title)
+
+    def _rename(self, video: DetectedVideo, title: str) -> None:
+        video.title = None
+        video.title = self._unique_title(title)
+        self._changed(video)
+
+    def _number_lessons(self) -> None:
+        """
+        Put the lessons in order, with a number at the start of each title so that
+        the files sort the same way. The site's own numbers are kept if it has them.
+        """
+        self.videos.sort(key=lambda v: v.lesson.position if v.lesson else 0)
+        videos = [v for v in self.videos if v.lesson]
+        lessons = {v.lesson for v in videos}
+        numbers = [m[1] for lesson in lessons if (m := LEADING_NUMBER.match(lesson.title))]
+        all_numbered = len(numbers) == len(lessons)
+        if len(lessons) < 2 or (all_numbered and len(set(numbers)) == len(lessons)):
+            return
+        width = max(2, len(str(max(lesson.position for lesson in lessons))))
+        for video in videos:
+            title = video.lesson.title
+            if all_numbered:
+                title = LEADING_NUMBER.sub("", title)  # They start again in each chapter
+            self._rename(video, f"{video.lesson.position:0{width}d} {title}")
 
     def _changed(self, video: DetectedVideo) -> None:
         if self._on_change:
@@ -241,9 +304,11 @@ class StreamCollector:
 
         for key, video in silent:
             # Only pair them up when there's no doubt that they belong together
-            if len(silent) == len(audio) == 1:
-                video.audio_url = audio[0].url
+            tracks = [a for a in audio if a.lesson == video.lesson]
+            if len(tracks) == 1 and sum(1 for _, v in silent if v.lesson == video.lesson) == 1:
+                video.audio_url = tracks[0].url
             else:
                 video.video_only = True
             self._add(key, video)
+        self._number_lessons()
         return self.videos

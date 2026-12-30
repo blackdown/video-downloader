@@ -5,7 +5,7 @@ import pytest
 import core.browser_detect as browser_detect
 from core.downloader import VimeoDownloader
 from core.media import MediaInfo
-from core.stream_detect import StreamCollector, parse_embed, stream_key
+from core.stream_detect import Lesson, StreamCollector, parse_embed, stream_key
 
 CDN = "https://cdn.example.com/a"
 MASTER = """#EXTM3U
@@ -105,9 +105,9 @@ def test_titles():
     c._on_change = lambda v: changes.append(v.title)
     see(c, "1/m.m3u8", MASTER, title="Course")
     see(c, "2/m.m3u8", MASTER, title="Course")
-    see(c, "1/m.m3u8?token=new", MASTER, title="Welcome", specific=True)
-    see(c, "1/m.m3u8", MASTER, title="Something later", specific=True)
-    assert [v.title for v in c.finish()] == ["Welcome", "Course (2)"]
+    see(c, "1/m.m3u8?token=new", MASTER, lesson=Lesson(1, "Welcome"))
+    see(c, "1/m.m3u8", MASTER, lesson=Lesson(2, "Something later"))
+    assert [v.title for v in c.finish()] == ["Course (2)", "Welcome"]
     assert changes == ["Course", "Course (2)", "Welcome"]
 
 
@@ -209,4 +209,4 @@ def test_browser_steps_through_lessons(detect, site):
     videos = detect("course.html", "".join(
         f'<div class="lesson-item"><a href="#" onclick="play(\'/l{n}/master.m3u8\')">{n}<br>{name}<br>2:0{n}</a></div>'
         for n, name in ((1, "Welcome"), (2, "Colour"), (3, "Sound"))) + "<script>play('/l1/master.m3u8')</script>")
-    assert [v.title for v in videos] == ["Welcome", "Colour", "Sound"]
+    assert [v.title for v in videos] == ["1 Welcome", "2 Colour", "3 Sound"]

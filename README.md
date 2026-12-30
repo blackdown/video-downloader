@@ -65,7 +65,9 @@ Chrome or Edge must be installed. The first time cookies are used on macOS, it a
 Click **Detect Videos** to open the browser scanner:
 
 1. Enter a page URL (e.g., a Skillshare class page).
-2. Click **Detect**. Chrome or Edge opens, starts the video and steps through any list of lessons.
+2. Click **Detect**. Chrome or Edge opens, starts the video and visits every lesson in the page's menu, opening folded chapters as it goes. Untick **Get every lesson** if you only want the one on the page. A long course takes a while, and **Stop** keeps what has been found so far.
+   - Files are named after their lessons. The site's own numbers are used if it has them (`1.2 Making Toast`), otherwise they are added in menu order (`01 Welcome`).
+   - If there is no menu but the address has a lesson number in it, such as `lesson_id=1.3`, it counts through those instead.
 3. Check the videos found and click **Add to Queue**.
 
 It finds HLS and DASH streams, direct video files and embedded Vimeo and YouTube players. Audio-only streams are left out. The page address and title go with each video, so protected streams work and files get sensible names. If the audio is a separate stream it is added automatically, or the list says **No audio found**.
@@ -223,6 +225,7 @@ video-downloader/
 ├── core/
 │   ├── runtime.py       # Packaged/source and OS differences
 │   ├── stream_detect.py # Sorts a page's requests into videos
+│   ├── lesson_menu.py   # Finds the menu of lessons on a course page
 │   ├── detector.py      # URL and platform detection
 │   ├── downloader.py    # Download orchestration
 │   ├── commands.py      # yt-dlp command building

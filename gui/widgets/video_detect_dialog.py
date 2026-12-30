@@ -68,7 +68,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
     def destroy(self) -> None:
         """Close the window, and the browser if it's still looking."""
         if self._detector:
-            self._detector.stop()
+            self._detector.stop(discard=True)
         super().destroy()
 
     def _setup_ui(self) -> None:
@@ -87,7 +87,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             header_frame,
-            text="Enter page URL (e.g., Skillshare class page)",
+            text="Enter the address of a video or course page",
             font=ctk.CTkFont(size=12),
         ).pack(side="left")
 
@@ -114,6 +114,16 @@ class VideoDetectDialog(ctk.CTkToplevel):
             command=self._on_detect,
         )
         self.detect_button.grid(row=1, column=1, padx=(0, 8), pady=(0, 8))
+
+        self._whole_course = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            input_frame,
+            text="Get every lesson if the page has a menu of them",
+            variable=self._whole_course,
+            font=ctk.CTkFont(size=12),
+            checkbox_width=20,
+            checkbox_height=20,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
 
         # Status label
         self.status_label = ctk.CTkLabel(
@@ -174,7 +184,12 @@ class VideoDetectDialog(ctk.CTkToplevel):
         self._update_placeholder()
 
     def _on_detect(self) -> None:
-        """Start video detection."""
+        """Start video detection, or stop it if it's running."""
+        if self._detector:
+            self._detector.stop()
+            self.detect_button.configure(state="disabled", text="Stopping...")
+            return
+
         url = ''.join(self.url_entry.get().split())
         if not url:
             self._set_status("Please enter a URL", error=True)
@@ -204,8 +219,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
         # Clear previous results
         self._clear_results()
 
-        # Disable detect button during detection
-        self.detect_button.configure(state="disabled", text="Detecting...")
+        self.detect_button.configure(text="Stop")
         self._set_status("Launching browser...")
 
         self._detector = detect_videos_async(
@@ -213,6 +227,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
             browser=self.browser,
             headless=False,  # Need visible browser for auth
             timeout=15000,
+            whole_course=self._whole_course.get(),
             on_complete=self._later(self._finish_detection),
             on_progress=self._later(self._on_progress),
             on_video_found=self._later(self._show_video),
@@ -377,5 +392,6 @@ class VideoDetectDialog(ctk.CTkToplevel):
             return
 
         self.log.info(f"[Detect] Adding {len(videos)} video(s) to queue")
+        videos.sort(key=lambda v: v.lesson.position if v.lesson else 0)
         self.on_add_videos(videos)
         self.destroy()
