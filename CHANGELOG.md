@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- **macOS app build** (`build_macos.sh`), brought over from the `mac` branch. It now supports Apple Silicon as well as Intel Homebrew and includes video detection
+- **Login profile on macOS and Linux**: Chrome and Edge are found on macOS and the saved logins are used for downloads
 - **Download verification**: finished files are checked with ffprobe before being reported as completed
 - **Audio URL**: mux a video-only stream with its audio stream (GUI field and `--audio-url`)
 - **Video-only links** switch to their master playlist automatically when it can be found
@@ -31,6 +33,9 @@
 - Detect Videos dialog directs user to Settings for profile setup rather than hosting its own Setup button
 
 ### Fixed
+- Packaged apps no longer open a second copy of themselves when looking for cookies
+- Packaged macOS app: settings and log are saved to `~/Library`, Homebrew tools are found when opened from Finder and the bundled yt-dlp gets a clean environment
+- Profile setup on macOS says to quit the browser, since closing the window left it waiting forever
 - Missing segments no longer leave a silent hole in a "successful" download
 - The 1080p cap now applies to direct streams
 - Unlisted Vimeo embeds keep their `h=` hash and use the source page as referer

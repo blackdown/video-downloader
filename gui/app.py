@@ -5,6 +5,7 @@ Main application window for the Video Downloader GUI.
 import customtkinter as ctk
 from typing import Optional
 
+from core.runtime import log_path
 from .models.queue_item import QueueItem, QueueStatus
 from .models.settings import AppSettings
 from .managers.queue_manager import QueueManager
@@ -344,7 +345,7 @@ class MainWindow(ctk.CTk):
         self.log.info("Opening log viewer")
         # Create new log viewer or bring existing to front
         if self._log_viewer is None or not self._log_viewer.winfo_exists():
-            self._log_viewer = LogViewer(self)
+            self._log_viewer = LogViewer(self, log_file=str(log_path()))
         else:
             self._log_viewer.focus()
             self._log_viewer._load_log()  # Refresh

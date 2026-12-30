@@ -23,7 +23,7 @@ Run the GUI:
 python video_dl_gui.py
 ```
 
-Or use the bundled `video_dl.exe` on Windows.
+Or open `Video Downloader.app` on macOS or the bundled exe on Windows.
 
 ### Adding a URL
 
@@ -49,10 +49,16 @@ Every finished file is checked with ffprobe before it is marked as completed. A 
 
 1. Go to **Settings** and click **Setup Profile** under the Login Profile section.
 2. A Chrome window opens — log in to any sites you want to download from.
-3. Close the browser when done.
+3. Close the browser when done. On macOS quit it with Cmd+Q, because closing the window leaves it running.
 4. Downloads will now use the saved session cookies automatically.
 
-The profile is stored at `%LOCALAPPDATA%\VideoDownloader\detection-profile` and persists between sessions.
+The profile persists between sessions. It is stored in:
+
+- Windows: `%LOCALAPPDATA%\VideoDownloader\detection-profile`
+- macOS: `~/Library/Application Support/VideoDownloader/detection-profile`
+- Linux: `~/.local/share/VideoDownloader/detection-profile`
+
+Chrome or Edge must be installed. The first time cookies are used on macOS, it asks for permission to read the browser's "Safe Storage" keychain entry.
 
 ### Detect Videos from a Page
 
@@ -110,6 +116,22 @@ python video_dl.py "URL" [OPTIONS]
 ---
 
 ## Installation
+
+### macOS: Standalone App
+
+Build the app with yt-dlp and ffmpeg included:
+
+```bash
+brew install ffmpeg
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt pyinstaller
+./build_macos.sh
+open "dist/Video Downloader.app"
+```
+
+The app is built for the type of Mac you build it on. An Intel build also runs on Apple Silicon through Rosetta. If Python was installed with Homebrew you may also need `brew install python-tk`.
+
+Settings are kept in `~/Library/Application Support/Video Downloader/` and the log in `~/Library/Logs/Video Downloader/`.
 
 ### Windows: Standalone Executable
 
@@ -179,7 +201,11 @@ Direct stream URLs expire. Get a fresh URL from the source page.
 video-downloader/
 ├── video_dl_gui.py      # GUI entry point
 ├── video_dl.py          # CLI entry point
+├── build_macos.sh       # Builds the macOS app
+├── video_dl_gui.spec    # PyInstaller settings for the macOS app
+├── build_exe.py         # Builds the Windows exe
 ├── core/
+│   ├── runtime.py       # Packaged/source and OS differences
 │   ├── detector.py      # URL and platform detection
 │   ├── downloader.py    # Download orchestration
 │   ├── commands.py      # yt-dlp command building

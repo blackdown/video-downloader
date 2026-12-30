@@ -4,14 +4,12 @@ ffmpeg/ffprobe helpers: tool checks, download verification and muxing.
 
 import json
 import os
-import shutil
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .commands import get_bundled_path
+from .runtime import child_env, find_tool, no_window_flags
 
 # Codecs that are safe to put in an MP4 for editing and playback software.
 # Anything else (Opus, Vorbis, VP9...) is kept in MKV.
@@ -55,16 +53,6 @@ class DownloadResult:
     cancelled: bool = False
 
 
-def no_window_flags() -> int:
-    """Popen creationflags that stop a console window appearing on Windows."""
-    return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-
-
-def find_tool(name: str) -> Optional[str]:
-    """Find ffmpeg or ffprobe: bundled first, then on PATH."""
-    return get_bundled_path(name) or shutil.which(name)
-
-
 def missing_tools() -> List[str]:
     """Names of the required media tools that cannot be found."""
     return [name for name in ("ffmpeg", "ffprobe") if not find_tool(name)]
@@ -96,7 +84,7 @@ def probe_media(source: str, referer: Optional[str] = None,
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, creationflags=no_window_flags(),
+            timeout=timeout, creationflags=no_window_flags(), env=child_env(),
         )
         if result.returncode != 0:
             return None
@@ -174,7 +162,7 @@ def _run_ffmpeg(args: List[str]) -> Tuple[bool, str]:
     result = subprocess.run(
         [ffmpeg, "-v", "error", "-nostdin", "-y", *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        creationflags=no_window_flags(),
+        creationflags=no_window_flags(), env=child_env(),
     )
     lines = result.stderr.strip().splitlines()
     return result.returncode == 0, lines[-1] if lines else ""

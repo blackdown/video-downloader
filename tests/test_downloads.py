@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-import core.downloader as downloader_module
 import core.media as media
 from core.commands import CommandBuilder
 from core.downloader import VimeoDownloader

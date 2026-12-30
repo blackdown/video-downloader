@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -16,16 +17,26 @@ from rich.progress import Progress, BarColumn, TextColumn, TaskProgressColumn
 from .detector import VimeoDetector, VimeoType, VideoSource, WebpageScraper
 from .auth import CookieManager
 from .commands import (
-    CommandBuilder, PROGRESS_PREFIX, QUALITY_BEST, RESULT_PREFIX, get_ytdlp_command, safe_filename,
+    CommandBuilder, PROGRESS_PREFIX, QUALITY_BEST, RESULT_PREFIX, safe_filename,
 )
 from .media import (
-    DownloadResult, missing_tools, mux_streams, no_window_flags, probe_media,
-    remux_to_mp4_if_safe, verify_download,
+    DownloadResult, missing_tools, mux_streams, probe_media, remux_to_mp4_if_safe,
+    verify_download,
 )
 from .playlist import fetch_playlist, find_master, is_master
+from .runtime import child_env, get_ytdlp_command, no_window_flags
 
 
-console = Console()
+class _NullConsole:
+    """Stands in for rich's Console in windowed apps, where there is no terminal."""
+
+    def print(self, *args, **kwargs):
+        pass
+
+
+# Packaged GUI builds have no stdout, and rich loads modules with names that
+# PyInstaller struggles to bundle as soon as it prints something
+console = Console() if sys.stdout is not None else _NullConsole()
 
 
 class ProgressParser:
@@ -277,6 +288,9 @@ class VimeoDownloader:
             cookies_file = self.cookie_manager.get_detection_profile_cookies_file(domain)
             if cookies_file:
                 console.print(f"[dim]Using detection profile cookies for {domain}[/dim]")
+            elif self.cookie_manager.get_detection_profile_browser():
+                cookie_string = self.cookie_manager.get_detection_profile_browser()
+                console.print("[dim]Using login profile cookies[/dim]")
             elif cookies:
                 # Browser extraction succeeded earlier — let yt-dlp use the same browser
                 cookie_string = self.cookie_manager.get_cookie_string_for_ytdlp()
@@ -313,6 +327,9 @@ class VimeoDownloader:
             cookies_file = self.cookie_manager.get_detection_profile_cookies_file(urlparse(self.url).netloc)
             if cookies_file:
                 attempts.append((cookies_file, None))
+            profile_browser = self.cookie_manager.get_detection_profile_browser()
+            if profile_browser:
+                attempts.append((None, profile_browser))
             attempts.append((None, self.cookie_manager.get_cookie_string_for_ytdlp()))
         attempts.append((None, None))
 
@@ -329,7 +346,7 @@ class VimeoDownloader:
             try:
                 result = subprocess.run(
                     cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=60, creationflags=no_window_flags(),
+                    timeout=60, creationflags=no_window_flags(), env=child_env(),
                 )
                 info = json.loads(result.stdout) if result.returncode == 0 else None
             except (subprocess.TimeoutExpired, OSError, ValueError):
@@ -553,7 +570,6 @@ class VimeoDownloader:
         if self._cancelled:
             return DownloadResult(False, error="Cancelled", cancelled=True)
 
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
         try:
             self._process = subprocess.Popen(
                 cmd,
@@ -563,7 +579,7 @@ class VimeoDownloader:
                 bufsize=1,
                 encoding='utf-8',
                 errors='replace',
-                env=env,
+                env=child_env(),
                 creationflags=no_window_flags(),
             )
             if self._cancelled:  # Cancelled while it was starting
@@ -609,7 +625,7 @@ class VimeoDownloader:
         console.print("\n[cyan]Available formats:[/cyan]\n")
 
         try:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, env=child_env())
             return True
         except (subprocess.CalledProcessError, OSError):
             console.print("\n[red]✗ Failed to list formats[/red]")

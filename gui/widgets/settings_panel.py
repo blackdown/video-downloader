@@ -217,10 +217,10 @@ class SettingsPanel(ctk.CTkFrame):
 
     def _on_setup_profile(self) -> None:
         """Launch the profile setup browser."""
-        from core.browser_detect import setup_detection_profile, reset_detection_profile
+        from core.browser_detect import BROWSER_CLOSE_HINT, setup_detection_profile, reset_detection_profile
         reset_detection_profile()
         self._profile_btn.configure(state="disabled", text="Setting up...")
-        self._profile_status_label.configure(text="Profile: browser open — log in then close it", text_color="gray60")
+        self._profile_status_label.configure(text=f"Log in, then: {BROWSER_CLOSE_HINT}", text_color="gray60")
 
         def on_complete(success: bool, message: str):
             self.after(0, lambda: self._on_setup_complete(success, message))

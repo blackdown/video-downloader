@@ -14,19 +14,31 @@ from dataclasses import dataclass, field
 
 from typing import TYPE_CHECKING
 
+from .runtime import child_env, is_frozen, is_macos
+
 if TYPE_CHECKING:
     from playwright.sync_api import Request
 
 
 def _setup_bundled_browsers():
     """Set up Playwright browsers path for bundled exe."""
-    if getattr(sys, 'frozen', False):
-        # Running as bundled exe
-        exe_dir = Path(sys.executable).parent
-        browsers_dir = exe_dir / "playwright-browsers"
-        if browsers_dir.exists() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+    if not is_frozen() or "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+        return
+
+    # When packaged, Playwright only looks inside the app unless told otherwise,
+    # so fall back to where "playwright install" puts browsers
+    if sys.platform == 'win32':
+        installed = Path(os.environ.get('LOCALAPPDATA', '')) / 'ms-playwright'
+    elif is_macos():
+        installed = Path.home() / 'Library' / 'Caches' / 'ms-playwright'
+    else:
+        installed = Path.home() / '.cache' / 'ms-playwright'
+
+    for browsers_dir in (Path(sys.executable).parent / "playwright-browsers", installed):
+        if browsers_dir.exists():
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
-            print(f"[Playwright] Using bundled browsers: {browsers_dir}")
+            print(f"[Playwright] Using browsers in: {browsers_dir}")
+            return
 
 
 def _get_real_browser_exe() -> Optional[str]:
@@ -44,8 +56,13 @@ def _get_real_browser_exe() -> Optional[str]:
             Path(os.environ.get('PROGRAMFILES(X86)', 'C:\\Program Files (x86)')) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe',
             Path(os.environ.get('PROGRAMFILES', 'C:\\Program Files')) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe',
         ]
+    elif is_macos():
+        candidates = [
+            folder / f'{name}.app' / 'Contents' / 'MacOS' / name
+            for name in ('Google Chrome', 'Microsoft Edge')
+            for folder in (Path('/Applications'), Path.home() / 'Applications')
+        ]
     else:
-        import shutil
         for cmd in ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium']:
             found = shutil.which(cmd)
             if found:
@@ -58,6 +75,14 @@ def _get_real_browser_exe() -> Optional[str]:
             print(f"[Detect] Using browser: {p}")
             return str(p)
     return None
+
+
+def get_real_browser_name() -> str:
+    """yt-dlp's name for the browser that _get_real_browser_exe() finds."""
+    exe = Path(_get_real_browser_exe() or '').name.lower()
+    if 'edge' in exe:
+        return 'edge'
+    return 'chromium' if 'chromium' in exe else 'chrome'
 
 
 # Set up browsers path before importing playwright
@@ -82,6 +107,8 @@ def get_detection_profile_dir() -> Path:
     # Store in user's app data
     if os.name == 'nt':
         base = Path(os.environ.get('LOCALAPPDATA', Path.home()))
+    elif is_macos():
+        base = Path.home() / 'Library' / 'Application Support'
     else:
         base = Path.home() / '.local' / 'share'
     return base / 'VideoDownloader' / 'detection-profile'
@@ -92,6 +119,11 @@ def is_detection_profile_setup() -> bool:
     profile_dir = get_detection_profile_dir()
     # Check for a marker file that indicates setup is complete
     return (profile_dir / '.profile-ready').exists()
+
+
+# Closing the last window doesn't quit an app on macOS, and setup only
+# finishes once the browser has quit
+BROWSER_CLOSE_HINT = "Quit the browser (Cmd+Q)" if is_macos() else "Close the browser"
 
 
 def reset_detection_profile() -> None:
@@ -127,7 +159,7 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
         print("")
         print("=" * 50)
         print("SETUP: Log in to your video sites in the browser window.")
-        print("Close the browser window when you're done.")
+        print(f"{BROWSER_CLOSE_HINT} when you're done.")
         print("=" * 50)
 
         try:
@@ -138,7 +170,7 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
                 '--no-first-run',
                 '--no-default-browser-check',
                 'about:blank',
-            ])
+            ], env=child_env())
             print(f"[Setup] Browser open (PID {proc.pid}). Waiting for close...")
             proc.wait()
             print("[Setup] Browser closed, saving profile...")
@@ -251,12 +283,12 @@ class BrowserDetector:
             # macOS/Linux paths
             home = Path.home()
             if self.browser == "chrome":
-                if os.name == 'darwin':
+                if is_macos():
                     path = home / 'Library' / 'Application Support' / 'Google' / 'Chrome'
                 else:
                     path = home / '.config' / 'google-chrome'
             elif self.browser == "firefox":
-                if os.name == 'darwin':
+                if is_macos():
                     path = home / 'Library' / 'Application Support' / 'Firefox' / 'Profiles'
                 else:
                     path = home / '.mozilla' / 'firefox'

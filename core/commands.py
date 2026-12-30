@@ -2,59 +2,11 @@
 Command construction for different download methods.
 """
 
-import sys
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import List, Optional
 from .detector import VimeoType, VideoSource
-
-
-def get_bundled_path(tool_name: str) -> Optional[str]:
-    """
-    Find bundled executable path for a tool.
-    Checks for bundled versions when running as a PyInstaller exe.
-    """
-    # When running as bundled exe, check relative paths
-    if getattr(sys, 'frozen', False):
-        # Running as compiled exe
-        base_path = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(sys.executable).parent
-
-        # Check for bundled tools
-        if tool_name == "yt-dlp":
-            for check_path in [
-                base_path / "yt-dlp" / "yt-dlp.exe",
-                base_path / "yt-dlp.exe",
-            ]:
-                if check_path.exists():
-                    return str(check_path)
-        elif tool_name in ("ffmpeg", "ffprobe"):
-            for check_path in [
-                base_path / "ffmpeg" / f"{tool_name}.exe",
-                base_path / f"{tool_name}.exe",
-            ]:
-                if check_path.exists():
-                    return str(check_path)
-
-    return None
-
-
-def get_ytdlp_command() -> List[str]:
-    """Get the command to run yt-dlp (bundled or module)."""
-    bundled = get_bundled_path("yt-dlp")
-    if bundled:
-        return [bundled]
-    else:
-        return [sys.executable, "-m", "yt_dlp"]
-
-
-def get_ffmpeg_path() -> Optional[str]:
-    """Get path to ffmpeg (bundled or system)."""
-    bundled = get_bundled_path("ffmpeg")
-    if bundled:
-        return bundled
-    # Fall back to system ffmpeg
-    return None
+from .runtime import get_bundled_path, get_ytdlp_command
 
 
 # Prefixes for the machine-readable lines we ask yt-dlp to print
@@ -130,7 +82,7 @@ class CommandBuilder:
         args = []
 
         # Add ffmpeg path if bundled
-        ffmpeg_path = get_ffmpeg_path()
+        ffmpeg_path = get_bundled_path("ffmpeg")
         if ffmpeg_path:
             args += ["--ffmpeg-location", ffmpeg_path]
 

@@ -7,13 +7,14 @@ import shutil
 import tempfile
 import sqlite3
 import subprocess
-import sys
 import json
 import base64
 import ctypes
 import ctypes.wintypes
 from typing import Optional, Dict
 from pathlib import Path
+
+from .runtime import child_env, get_ytdlp_command, no_window_flags
 
 try:
     import browser_cookie3
@@ -43,6 +44,9 @@ def extract_detection_profile_cookies(domain: Optional[str] = None) -> Dict[str,
     Extract cookies directly from the dedicated detection profile.
     Works even when Chrome is running (uses a temp copy of the DB).
     """
+    if os.name != 'nt':
+        return {}  # Windows encryption only: see get_detection_profile_browser()
+
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
@@ -237,6 +241,22 @@ class CookieManager:
             return None
         return write_cookies_to_netscape_file(cookies, domain)
 
+    def get_detection_profile_browser(self) -> Optional[str]:
+        """
+        The login profile as a yt-dlp --cookies-from-browser value, or None.
+
+        On macOS and Linux yt-dlp can decrypt the profile itself. macOS asks
+        for permission to use the browser's keychain entry the first time.
+        """
+        if os.name == 'nt':
+            return None
+        from .browser_detect import (
+            get_detection_profile_dir, get_real_browser_name, is_detection_profile_setup,
+        )
+        if not is_detection_profile_setup():
+            return None
+        return f"{get_real_browser_name()}:{get_detection_profile_dir() / 'Default'}"
+
     def _extract_with_ytdlp(self, domain: Optional[str] = None) -> Dict:
         """Extract cookies using yt-dlp (handles Chrome encryption on Windows)."""
         try:
@@ -253,7 +273,7 @@ class CookieManager:
             target_url = f"https://{domain}/" if domain else "https://example.com"
 
             cmd = [
-                sys.executable, "-m", "yt_dlp",
+                *get_ytdlp_command(),
                 "--cookies-from-browser", browser_arg,
                 "--cookies", cookie_file,
                 "--skip-download",
@@ -263,7 +283,8 @@ class CookieManager:
                 target_url
             ]
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                                    env=child_env(), creationflags=no_window_flags())
 
             # Check for common errors
             if result.stderr:
