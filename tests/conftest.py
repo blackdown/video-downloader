@@ -19,7 +19,9 @@ REQUESTS = []
 
 
 def ffmpeg(*args):
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+    # Forward slashes, because the DASH writer looks for the folder's last one
+    args = [arg.as_posix() if isinstance(arg, Path) else str(arg) for arg in args]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
 
 
 def write_master(path, variants, audio="audio/index.m3u8"):
@@ -68,6 +70,7 @@ def site(tmp_path_factory):
     ffmpeg("-i", root / "muxed/index.m3u8", "-c", "copy", root / "clip.mp4")
     (root / "dash").mkdir()
     ffmpeg("-i", root / "clip.mp4", "-c", "copy", "-f", "dash", root / "dash/video.mpd")
+    assert list((root / "dash").glob("chunk*")), "ffmpeg put the DASH segments somewhere else"
 
     (root / "page.html").write_text(
         '<html><head><title>Lesson page</title></head><body><video>'

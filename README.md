@@ -151,7 +151,7 @@ Leave out `--no-chromium` to include a browser for computers without Chrome or E
 
 ### Automatic Builds
 
-GitHub tests every push on Windows, macOS and Linux, then builds the Windows and macOS apps and checks that they work. To get one, open the latest run under [Actions](../../actions) and download it from **Artifacts**. You need to be signed in to GitHub and builds are kept for 14 days.
+GitHub tests every push on Windows, macOS and Linux, then builds the Windows and macOS (Apple Silicon) apps and checks that they work. To get one, open the latest run under [Actions](../../actions) and download it from **Artifacts**. You need to be signed in to GitHub and builds are kept for 14 days.
 
 To check an app on your own computer, run it with `--self-test report.txt`.
 

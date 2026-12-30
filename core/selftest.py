@@ -12,11 +12,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
 from . import browser_detect
-from .auth import read_with_browser
+from .auth import read_with_browser, read_with_ytdlp
 from .downloader import VimeoDownloader
 from .media import _run_ffmpeg
 from .runtime import child_env, find_tool, get_bundled_path, get_ytdlp_command, is_frozen, no_window_flags
@@ -101,7 +102,16 @@ def _check_login() -> str:
     jar, problem = read_with_browser()
     if not any(cookie.name == "selftest" and cookie.value == "ok" for cookie in jar or []):
         raise RuntimeError(problem or "The login profile lost its cookie")
-    return "cookie read back"
+    if sys.platform == "win32":
+        return "cookie read back by the browser"
+
+    # Quicker when it works, but macOS may want permission first
+    profile = browser_detect.get_detection_profile_dir() / "Default"
+    start = time.monotonic()
+    jar, problem = read_with_ytdlp(f"{browser_detect.get_real_browser_name()}:{profile}")
+    found = any(cookie.name == "selftest" for cookie in jar or [])
+    return (f"cookie read back by the browser. Directly by yt-dlp: {'yes' if found else problem or 'no cookies'} "
+            f"({time.monotonic() - start:.0f}s)")
 
 
 def run(report_path: str) -> int:

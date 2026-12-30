@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import sys
 import time
 
 import pytest
@@ -131,6 +132,8 @@ def test_login_profile_is_read_by_its_browser(tmp_path):
 
     jar, problem = auth.read_with_browser()
     assert not problem and [(c.domain, c.value) for c in jar] == [(".example.com", "secret")]
-    if os.name != "nt":
-        access = auth.CookieManager().for_url("https://www.example.com/")
-        assert access.browser_arg and [c.value for c in access.jar] == ["secret"]
+    access = auth.CookieManager().for_url("https://www.example.com/")
+    assert [c.value for c in access.jar] == ["secret"]
+    if sys.platform == "linux":
+        # On macOS this needs someone to allow keychain access, else the browser is asked
+        assert access.browser_arg

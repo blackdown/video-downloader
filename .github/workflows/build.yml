@@ -69,15 +69,9 @@ jobs:
           retention-days: 14
 
   macos:
-    name: macOS app (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Apple Silicon, runner: macos-15, file: VideoDownloader-macOS-AppleSilicon }
-          - { name: Intel, runner: macos-15-intel, file: VideoDownloader-macOS-Intel }
+    name: macOS app (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
@@ -107,9 +101,9 @@ jobs:
           cat report.txt
           exit $code
       - name: Zip
-        run: ditto -c -k --keepParent "dist/Video Downloader.app" "${{ matrix.file }}.zip"
+        run: ditto -c -k --keepParent "dist/Video Downloader.app" VideoDownloader-macOS.zip
       - uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.file }}
-          path: ${{ matrix.file }}.zip
+          name: VideoDownloader-macOS
+          path: VideoDownloader-macOS.zip
           retention-days: 14

@@ -29,6 +29,8 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def macos(monkeypatch, home):
+    if sys.platform == "win32":
+        pytest.skip("Windows paths can't stand in for macOS ones, and there is a macOS build to test those")
     monkeypatch.setattr(sys, "platform", "darwin")
     return home
 
