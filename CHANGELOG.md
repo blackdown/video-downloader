@@ -39,6 +39,7 @@
 - Detect Videos dialog directs user to Settings for profile setup rather than hosting its own Setup button
 
 ### Fixed
+- A batch of course pages that all give the same video no longer downloads it over and over
 - **Detect Videos** opens without an error and passes the page address, title and any separate audio to the queue
 - Detect Videos finds DASH streams, direct video files and embedded players, lists each video once and leaves out audio-only streams
 - Detect Videos no longer changes addresses containing `/en/` or `/projects` on sites other than Skillshare

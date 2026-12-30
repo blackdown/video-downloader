@@ -24,6 +24,7 @@ from .media import (
     verify_download,
 )
 from .playlist import fetch_playlist, find_master, is_master
+from .stream_detect import stream_key
 from .runtime import child_env, get_ytdlp_command, kill_tree, new_group_flags, no_window_flags
 
 
@@ -191,6 +192,17 @@ class ProgressParser:
         self.percent = max(self.percent, percent)
 
 
+def _video_identity(info: dict) -> Optional[str]:
+    """Something that is the same whenever yt-dlp finds the same video, or None."""
+    extractor = info.get("extractor_key") or info.get("ie_key") or "Generic"
+    if extractor not in ("Generic", "HTML5MediaEmbed") and info.get("id"):
+        return f"{extractor}:{info['id']}"
+    # Elsewhere the id comes from the page's address, so go by the file itself
+    formats = info.get("formats") or [info]
+    url = formats[0].get("manifest_url") or formats[0].get("url")
+    return stream_key(url) if url else None
+
+
 class VimeoDownloader:
     """Main downloader class that orchestrates the download process."""
     
@@ -206,6 +218,7 @@ class VimeoDownloader:
         self.referer_url = " ".join(referer_url.split()) if referer_url else None
         self.audio_url = audio_url  # Separate audio stream to mux with the video
         self.title: Optional[str] = None
+        self.page_video: Optional[str] = None  # Identifies the video found on a page
         self.notes: List[str] = []  # Things the user should know about the result
 
         self.detector = None
@@ -332,6 +345,7 @@ class VimeoDownloader:
             if entries is not None and not any(entries):
                 continue
             self.title = info.get("title")
+            self.page_video = _video_identity(next(filter(None, entries)) if entries else info)
             count = info.get("playlist_count") or 0
             if count > 1:
                 self.notes.append(f"This page has {count} videos: only the first was downloaded")
@@ -384,7 +398,10 @@ class VimeoDownloader:
         self.referer_url = self.referer_url or self.url
         self.url = best_url
         self.detector = VimeoDetector(best_url, cookies)
-        return self.detector.parse_url()
+        video_id, video_hash = self.detector.parse_url()
+        self.page_video = f"{source.value}:{video_id}" if source in (
+            VideoSource.VIMEO, VideoSource.YOUTUBE) else stream_key(best_url)
+        return video_id, video_hash
 
     def _resolve_video_only_stream(self) -> None:
         """

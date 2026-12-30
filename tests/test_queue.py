@@ -164,3 +164,21 @@ def test_kill_tree_stops_children():
     while running() and time.time() < end:
         time.sleep(0.05)
     assert not running()
+
+
+def test_same_video_from_every_page_is_downloaded_once(server, site, tmp_path, monkeypatch):
+    # The page ignores the lesson in its address, but one address really is different
+    (site / "lesson.html").write_text('<title>Course</title><video src="/clip.mp4"></video>')
+    (site / "other.html").write_text('<title>Other</title><video src="/clip.mp4?id=2"></video>')
+    events = EventProcessor()
+    manager = QueueManager(AppSettings(output_folder=str(tmp_path / "out"), no_cookies=True), events)
+    manager.add_urls([f"{server}/lesson.html?lesson_id=1.{n}" for n in (1, 2, 3)] + [f"{server}/other.html"])
+    end = time.time() + 60
+    while not finished(manager)() and time.time() < end:
+        events.process_pending()
+        time.sleep(0.01)
+    items = manager.get_all_items()
+    lessons = [i.status for i in items[:3]]
+    assert lessons.count(Status.COMPLETED) == 1 and lessons.count(Status.ERROR) == 2
+    assert all("Detect Videos" in i.error_message for i in items if i.status == Status.ERROR)
+    assert items[3].status == Status.COMPLETED

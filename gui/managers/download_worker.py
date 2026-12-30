@@ -107,6 +107,7 @@ class DownloadWorker:
                 return
 
             # Extract info from analyzer
+            self.item.page_video = self._downloader.page_video
             detector = self._downloader.detector
             if detector:
                 self.item.platform = detector.source.value

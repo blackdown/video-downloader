@@ -205,16 +205,32 @@ class QueueManager:
         if self._on_item_updated:
             self._on_item_updated(item)
 
+    def _is_repeat(self, item: QueueItem) -> bool:
+        """
+        Whether a different page has already given this video.
+
+        Some course sites send the same page for every lesson and only change the
+        video once it's running in a browser.
+        """
+        return item.page_video is not None and any(
+            other.page_video == item.page_video and other.url != item.url
+            and other.status in (QueueStatus.READY, QueueStatus.DOWNLOADING, QueueStatus.COMPLETED)
+            for other in self._items.values() if other is not item)
+
     # Event handlers
     def _on_status_change(self, event: GUIEvent) -> None:
         """Handle status change event."""
         item = self._items.get(event.item_id)
         if item:
             item.status = event.data
+            if item.status == QueueStatus.READY and self._is_repeat(item):
+                item.status = QueueStatus.ERROR
+                item.error_message = ("This page gave the same video as another address in the queue. "
+                                      "Use Detect Videos for this site")
             self._notify_item_updated(item)
 
             # Finished with this phase, so something else can start
-            if event.data in (QueueStatus.READY, QueueStatus.CANCELLED):
+            if event.data in (QueueStatus.READY, QueueStatus.CANCELLED):  # READY includes repeats
                 self._release(item.id)
                 self._start_next()
 

@@ -38,6 +38,7 @@ class QueueItem:
     custom_filename: Optional[str] = None  # User-specified filename (without extension)
     referer_url: Optional[str] = None  # Source page URL used as HTTP Referer
     audio_url: Optional[str] = None  # Separate audio stream to mux with the video
+    page_video: Optional[str] = None  # Identifies the video found on a page
     warning: Optional[str] = None  # Something to check about a completed download
 
     def get_platform_short(self) -> str:
