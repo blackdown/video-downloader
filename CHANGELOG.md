@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **Automatic builds**: GitHub tests every push and builds the Windows and macOS apps. `--self-test` checks a finished app
 - **macOS app build** (`build_macos.sh`), brought over from the `mac` branch. It now supports Apple Silicon as well as Intel Homebrew and includes video detection
 - **Login profile on macOS and Linux**: Chrome and Edge are found on macOS and the saved logins are used for downloads
 - **Download verification**: finished files are checked with ffprobe before being reported as completed
@@ -20,6 +21,7 @@
 - **Default save folder** set to the current user's `Videos` folder
 
 ### Changed
+- The Windows build includes the files playwright-stealth needs and no longer compresses the bundled yt-dlp, which could damage it
 - `browser-cookie3` and `cryptography` are no longer needed
 - **Max quality now means the highest resolution**. It used to prefer H.264, which usually meant 1080p on YouTube. Tick **Prefer H.264 + AAC** for the old preference
 - Files are saved as MKV when their codecs don't suit MP4

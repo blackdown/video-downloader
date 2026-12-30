@@ -55,7 +55,7 @@ def download_ffmpeg():
     with zipfile.ZipFile(zip_path, 'r') as zf:
         # Extract just the bin folder contents
         for member in zf.namelist():
-            if '/bin/' in member and member.endswith('.exe'):
+            if member.endswith(('/bin/ffmpeg.exe', '/bin/ffprobe.exe')):
                 # Extract to ffmpeg_dir with flat structure
                 filename = os.path.basename(member)
                 with zf.open(member) as src, open(ffmpeg_dir / filename, 'wb') as dst:
@@ -102,7 +102,7 @@ def get_playwright_chromium():
 
     # Find chromium directory
     for item in browsers_path.iterdir():
-        if item.is_dir() and "chromium" in item.name.lower():
+        if item.is_dir() and item.name.startswith("chromium-"):
             print(f"  Found Playwright Chromium at {item}")
             return item
 
@@ -120,7 +120,9 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 block_cipher = None
 
 # Data files to include
-datas = collect_data_files('rich')  # rich uses dynamic imports for unicode data
+datas = collect_data_files('rich', include_py_files=True)  # rich uses dynamic imports for unicode data
+datas += collect_data_files('customtkinter')  # Themes and fonts
+datas += collect_data_files('playwright_stealth')  # Its scripts
 
 # Binary files to include
 binaries = []
@@ -149,6 +151,7 @@ a = Analysis(
         'yt_dlp',
         'playwright',
         'playwright.sync_api',
+        'playwright_stealth',
         'requests',
         'PIL',
         'PIL._tkinter_finder',
@@ -177,8 +180,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
+    upx=False,  # Compressing the bundled yt-dlp can damage it
     runtime_tmpdir=None,
     console=False,  # No console window
     disable_windowed_traceback=False,
@@ -217,7 +219,8 @@ def build():
     ytdlp_dir = download_ytdlp()
 
     print("\n  Checking Playwright Chromium...")
-    chromium_dir = get_playwright_chromium()
+    # Only used on computers without Chrome or Edge
+    chromium_dir = None if "--no-chromium" in sys.argv else get_playwright_chromium()
 
     # Step 2: Install PyInstaller if needed
     print("\n[2/5] Checking PyInstaller...")
@@ -260,7 +263,8 @@ def build():
     print("  BUILD COMPLETE!")
     print("="*60)
     print(f"\n  Output: {DIST_DIR / 'VideoDownloader.exe'}")
-    print(f"  Use the .bat file to launch with Playwright support")
+    if chromium_dir:
+        print("  Use the .bat file to launch with Playwright support")
     print("")
 
 

@@ -139,17 +139,25 @@ Settings are kept in `~/Library/Application Support/Video Downloader/` and the l
 
 ### Windows: Standalone Executable
 
-Download `video_dl.exe` from the [Releases](../../releases) page.
+Download the exe from the [Releases](../../releases) page. yt-dlp and ffmpeg are included.
 
-Install external tools:
+To build it yourself:
 ```powershell
-winget install yt-dlp
-winget install ffmpeg
+pip install -r requirements.txt pyinstaller
+python build_exe.py --no-chromium
 ```
+
+Leave out `--no-chromium` to include a browser for computers without Chrome or Edge.
+
+### Automatic Builds
+
+GitHub tests every push on Windows, macOS and Linux, then builds the Windows and macOS apps and checks that they work. To get one, open the latest run under [Actions](../../actions) and download it from **Artifacts**. You need to be signed in to GitHub and builds are kept for 14 days.
+
+To check an app on your own computer, run it with `--self-test report.txt`.
 
 ### Run from Source
 
-1. Install external tools (see above or use your package manager).
+1. Install ffmpeg (`winget install ffmpeg`, `brew install ffmpeg` or your package manager).
 
 2. Create a virtual environment and install dependencies:
 ```bash
