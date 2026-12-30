@@ -64,6 +64,10 @@ class DownloadWorker:
         """Check if the worker is currently running."""
         return self._thread is not None and self._thread.is_alive()
 
+    def is_analyzed(self) -> bool:
+        """True if the download can start without analysing the URL again."""
+        return self._downloader is not None and self._downloader.command_builder is not None
+
     def _run(self) -> None:
         """Main worker thread function."""
         try:
@@ -89,8 +93,12 @@ class DownloadWorker:
                 audio_url=self.item.audio_url,
             )
 
+            if self._cancel_event.is_set():  # Cancelled before there was a downloader to tell
+                self._handle_cancelled()
+                return
+
             self.log.debug(f"[{self.item.id}] Calling downloader.analyze()")
-            if not self._downloader.analyze():
+            if not self._downloader.analyze() and not self._cancel_event.is_set():
                 self._handle_error("Failed to analyze video URL")
                 return
 
@@ -161,12 +169,13 @@ class DownloadWorker:
 
     def start_download(self) -> None:
         """Start just the download phase for an already-analyzed item."""
-        if self._thread and self._thread.is_alive():
-            self.log.warning(f"[{self.item.id}] Worker already running")
-            return
+        if self._thread:
+            # The last thing the previous phase does is report that it's done,
+            # so its thread may still be finishing
+            self._thread.join(timeout=5)
 
-        if not self._downloader:
-            self.log.error(f"[{self.item.id}] Cannot start download - not analyzed yet")
+        if not self.is_analyzed() or self.is_running():
+            self._handle_error("The download could not be started")
             return
 
         self.log.info(f"[{self.item.id}] Starting download for analyzed item")

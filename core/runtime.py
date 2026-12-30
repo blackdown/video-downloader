@@ -7,6 +7,7 @@ environment for child processes and where settings and logs are kept.
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -98,6 +99,31 @@ def child_env() -> dict:
 def no_window_flags() -> int:
     """Popen creationflags that stop a console window appearing on Windows."""
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def new_group_flags() -> dict:
+    """Popen options that let kill_tree() stop the process and its children."""
+    return {} if sys.platform == "win32" else {"start_new_session": True}
+
+
+def kill_tree(process: subprocess.Popen) -> None:
+    """
+    Stop a process and everything it started.
+
+    yt-dlp starts ffmpeg, and the packaged yt-dlp runs as two processes, so
+    stopping only the first would leave the download going in the background.
+    The process must have been started with new_group_flags().
+    """
+    if process.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=True,
+                           capture_output=True, creationflags=no_window_flags())
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        process.kill()
 
 
 def _writable_file(name: str, *library_folder: str) -> Path:

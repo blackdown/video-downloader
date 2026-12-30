@@ -149,7 +149,6 @@ a = Analysis(
         'yt_dlp',
         'playwright',
         'playwright.sync_api',
-        'browser_cookie3',
         'requests',
         'PIL',
         'PIL._tkinter_finder',

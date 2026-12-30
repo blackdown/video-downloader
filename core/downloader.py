@@ -10,12 +10,12 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from contextlib import nullcontext
 from typing import Callable, List, Optional
-from urllib.parse import urlparse
 from rich.console import Console
 from rich.progress import Progress, BarColumn, TextColumn, TaskProgressColumn
 from .detector import VimeoDetector, VimeoType, VideoSource, WebpageScraper
-from .auth import CookieManager
+from .auth import CookieAccess, CookieManager
 from .commands import (
     CommandBuilder, PROGRESS_PREFIX, QUALITY_BEST, RESULT_PREFIX, safe_filename,
 )
@@ -24,7 +24,11 @@ from .media import (
     verify_download,
 )
 from .playlist import fetch_playlist, find_master, is_master
-from .runtime import child_env, get_ytdlp_command, no_window_flags
+from .runtime import child_env, get_ytdlp_command, kill_tree, new_group_flags, no_window_flags
+
+
+# Errors that logging in might fix
+LOGIN_ERROR = re.compile(r"\b(401|403|log ?in|logged|sign in|cookies|private|members?|subscri)", re.IGNORECASE)
 
 
 class _NullConsole:
@@ -205,7 +209,8 @@ class VimeoDownloader:
         self.notes: List[str] = []  # Things the user should know about the result
 
         self.detector = None
-        self.cookie_manager = None
+        self.cookie_manager = CookieManager(browser, profile)
+        self.cookie_access: Optional[CookieAccess] = None  # The login in use, if any
         self.command_builder = None
         self._process: Optional[subprocess.Popen] = None
         self._cancelled = False
@@ -215,31 +220,30 @@ class VimeoDownloader:
 
         console.print(f"[cyan]Analysing video:[/cyan] {self.url}")
 
-        # Extract cookies (unless skipped)
-        self.cookie_manager = CookieManager(self.browser, self.profile)
-        if self.skip_cookies:
-            cookies = {}
-            console.print("[dim]Skipping cookie extraction[/dim]")
-        else:
-            cookies = self.cookie_manager.extract_cookies()
-
-        # Detect video type
-        self.detector = VimeoDetector(self.url, cookies)
+        self.detector = VimeoDetector(self.url)
         video_id, video_hash = self.detector.parse_url()
 
+        if self.skip_cookies:
+            console.print("[dim]Skipping cookie extraction[/dim]")
+        else:
+            self.cookie_access = self.cookie_manager.for_url(self.url)
+            if self.cookie_access:
+                console.print(f"[dim]Using cookies from: {self.cookie_access.label}[/dim]")
+                self.detector.cookies = self.cookie_access.jar
+
         # If URL doesn't match known patterns, look for a video on the page
-        page_access = None
         if not video_id:
             console.print("[dim]URL not recognized, scanning webpage for embedded videos...[/dim]")
 
             # yt-dlp supports far more sites than we have patterns for, so ask it first
-            page_access = self._probe_webpage()
-            if page_access:
+            if self._probe_webpage():
                 # Keep the page URL: it is what lets yt-dlp fetch audio, video and headers together
                 self.detector.source = VideoSource.WEBPAGE
                 self.detector.is_master_playlist = True
                 self.detector.video_id = video_id = "webpage"
             else:
+                if self._cancelled:
+                    return False
                 video_id, video_hash = self._scrape_webpage()
 
         if not video_id:
@@ -276,81 +280,51 @@ class VimeoDownloader:
         if source in (VideoSource.KINESCOPE, VideoSource.GETCOURSE, VideoSource.SKILLSHARE, VideoSource.DIRECT_STREAM):
             self._resolve_video_only_stream()
 
-        # Build command — prefer detection profile cookies file if browser extraction won't work
-        cookie_string = None
-        cookies_file = None
-        if page_access:
-            # Use whichever login worked when we looked at the page
-            cookies_file, cookie_string = page_access
-        elif not self.skip_cookies:
-            domain = urlparse(self.url).netloc
-            # Try detection profile cookies first (works without browser open, no admin needed)
-            cookies_file = self.cookie_manager.get_detection_profile_cookies_file(domain)
-            if cookies_file:
-                console.print(f"[dim]Using detection profile cookies for {domain}[/dim]")
-            elif self.cookie_manager.get_detection_profile_browser():
-                cookie_string = self.cookie_manager.get_detection_profile_browser()
-                console.print("[dim]Using login profile cookies[/dim]")
-            elif cookies:
-                # Browser extraction succeeded earlier — let yt-dlp use the same browser
-                cookie_string = self.cookie_manager.get_cookie_string_for_ytdlp()
-            # else: both failed — pass neither, yt-dlp will use --no-cookies-from-browser
-
         self.command_builder = CommandBuilder(
             video_id, video_hash, video_type,
-            self.password, cookie_string, original_url=self.url,
-            source=source, cookies_file=cookies_file,
-            referer_url=self.referer_url,
+            self.password, self.cookie_access.browser_arg if self.cookie_access else None,
+            original_url=self.url, source=source, referer_url=self.referer_url,
         )
-        
+
         # Show warnings
         if video_type == VimeoType.PASSWORD_PROTECTED and not self.password:
             console.print("[yellow]⚠ Video is password-protected. Use --password flag.[/yellow]")
             return False
         
         if video_type == VimeoType.LOGIN_REQUIRED:
-            console.print("[yellow]⚠ Video requires login. Using browser cookies.[/yellow]")
+            console.print("[yellow]⚠ Video requires login.[/yellow]")
         
         if video_type == VimeoType.EMBED_ONLY:
             console.print("[yellow]⚠ Video is embed-only. You may need the embedding page URL.[/yellow]")
         
         return True
 
-    def _probe_webpage(self) -> Optional[tuple]:
+    def _cookies_file(self):
+        """Context manager giving a temporary cookies file, or None if one isn't needed."""
+        return self.cookie_access.ytdlp_file() if self.cookie_access else nullcontext()
+
+    def _probe_webpage(self) -> bool:
         """
         Ask yt-dlp whether it can handle this page itself.
 
-        Returns the (cookies_file, cookie_string) that worked, or None.
+        Tries with the login first, then without: stale cookies can be worse
+        than none. Leaves cookie_access set to whichever worked.
         """
-        attempts = []
-        if not self.skip_cookies:
-            cookies_file = self.cookie_manager.get_detection_profile_cookies_file(urlparse(self.url).netloc)
-            if cookies_file:
-                attempts.append((cookies_file, None))
-            profile_browser = self.cookie_manager.get_detection_profile_browser()
-            if profile_browser:
-                attempts.append((None, profile_browser))
-            attempts.append((None, self.cookie_manager.get_cookie_string_for_ytdlp()))
-        attempts.append((None, None))
-
-        for cookies_file, cookie_string in attempts:
-            access = CommandBuilder(
-                None, None, VimeoType.PUBLIC, self.password, cookie_string,
-                original_url=self.url, source=VideoSource.WEBPAGE,
-                cookies_file=cookies_file, referer_url=self.referer_url,
-            ).access_args()
-            cmd = get_ytdlp_command() + access + [
-                "--dump-single-json", "--no-playlist", "--playlist-items", "1",
-                "--no-warnings", "-q", self.url,
-            ]
-            try:
-                result = subprocess.run(
-                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=60, creationflags=no_window_flags(), env=child_env(),
-                )
-                info = json.loads(result.stdout) if result.returncode == 0 else None
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                info = None
+        login = self.cookie_access
+        for access in ([login, None] if login else [None]):
+            if self._cancelled:
+                return False
+            self.cookie_access = access
+            with self._cookies_file() as cookies_file:
+                args = CommandBuilder(
+                    None, None, VimeoType.PUBLIC, self.password, access.browser_arg if access else None,
+                    original_url=self.url, source=VideoSource.WEBPAGE,
+                    cookies_file=cookies_file, referer_url=self.referer_url,
+                ).access_args()
+                info = self._read_json(get_ytdlp_command() + args + [
+                    "--dump-single-json", "--no-playlist", "--playlist-items", "1",
+                    "--no-warnings", "-q", self.url,
+                ])
             if not info:
                 continue
 
@@ -361,19 +335,41 @@ class VimeoDownloader:
             count = info.get("playlist_count") or 0
             if count > 1:
                 self.notes.append(f"This page has {count} videos: only the first was downloaded")
-            return cookies_file, cookie_string
+            return True
 
-        return None
+        self.cookie_access = login
+        return False
+
+    def _read_json(self, cmd: list, timeout: int = 60) -> Optional[dict]:
+        """Run a command that prints JSON. Can be stopped by cancel()."""
+        try:
+            self._process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", env=child_env(),
+                creationflags=no_window_flags(), **new_group_flags(),
+            )
+            if self._cancelled:  # Cancelled while it was starting
+                kill_tree(self._process)
+            output, _ = self._process.communicate(timeout=timeout)
+            return json.loads(output) if self._process.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            self._stop_process()
+
+    def _stop_process(self) -> None:
+        """Make sure the current child process has gone, whatever happened."""
+        process, self._process = self._process, None
+        if process and process.poll() is None:
+            kill_tree(process)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
 
     def _scrape_webpage(self) -> tuple:
         """Search the page source for a video URL. Returns (video_id, video_hash)."""
-        # Extract cookies for the target domain (not just vimeo.com)
-        cookies = {}
-        if not self.skip_cookies:
-            domain = urlparse(self.url).netloc
-            console.print(f"[dim]Extracting cookies for {domain}...[/dim]")
-            cookies = self.cookie_manager.extract_cookies(domain) or {}
-
+        cookies = self.cookie_access.jar if self.cookie_access else None
         found_urls = WebpageScraper(self.url, cookies).fetch_and_scan()
         if not found_urls:
             return None, None
@@ -494,7 +490,7 @@ class VimeoDownloader:
         self._cancelled = True
         process = self._process
         if process:
-            process.terminate()
+            kill_tree(process)
 
     def reset_cancel(self) -> None:
         """Allow a cancelled download to be started again."""
@@ -516,16 +512,24 @@ class VimeoDownloader:
                 f"{' and '.join(missing)} not found. Audio and video can't be joined or checked "
                 "without them, so please install ffmpeg and try again"))
 
-        if self.audio_url:
-            result = self._execute_separate_audio(output_path, filename, on_progress, on_line, options)
-        else:
-            cmd = self.command_builder.build_ytdlp_command(output_path, filename=filename, **options)
-            result = self._run_ytdlp(cmd, ProgressParser(on_progress), on_line)
-            if result.ok:
-                result.path = remux_to_mp4_if_safe(result.path)
+        with self._cookies_file() as cookies_file:
+            self.command_builder.cookies_file = cookies_file
+            try:
+                if self.audio_url:
+                    result = self._execute_separate_audio(output_path, filename, on_progress, on_line, options)
+                else:
+                    cmd = self.command_builder.build_ytdlp_command(output_path, filename=filename, **options)
+                    result = self._run_ytdlp(cmd, ProgressParser(on_progress), on_line)
+            finally:
+                self.command_builder.cookies_file = None
 
         if result.ok:
+            if not self.audio_url:
+                result.path = remux_to_mp4_if_safe(result.path)
             result.warnings = self.notes + result.warnings
+        elif LOGIN_ERROR.search(result.error or "") and not self.skip_cookies and not self.cookie_access:
+            reason = self.cookie_manager.problems[0] if self.cookie_manager.problems else "none were found for this site"
+            result.error += f" (No login cookies were used: {reason})"
         return result
 
     def _execute_separate_audio(self, output_path: str, filename: Optional[str],
@@ -581,9 +585,10 @@ class VimeoDownloader:
                 errors='replace',
                 env=child_env(),
                 creationflags=no_window_flags(),
+                **new_group_flags(),
             )
             if self._cancelled:  # Cancelled while it was starting
-                self._process.terminate()
+                kill_tree(self._process)
             for line in self._process.stdout:
                 parser.parse_line(line)
                 if on_line and line.strip():
@@ -592,7 +597,7 @@ class VimeoDownloader:
         except OSError as e:
             return DownloadResult(False, error=f"Could not run yt-dlp: {e}")
         finally:
-            self._process = None
+            self._stop_process()  # Still running if we were interrupted with Ctrl+C
 
         if self._cancelled:
             return DownloadResult(False, error="Cancelled", cancelled=True)
@@ -619,13 +624,14 @@ class VimeoDownloader:
             console.print("[red]Run analyze() first[/red]")
             return False
 
-        cmd = (get_ytdlp_command() + self.command_builder.access_args()
-               + ["-F", "--no-playlist", self.command_builder.get_url()])
-
         console.print("\n[cyan]Available formats:[/cyan]\n")
 
         try:
-            subprocess.run(cmd, check=True, env=child_env())
+            with self._cookies_file() as cookies_file:
+                self.command_builder.cookies_file = cookies_file
+                cmd = (get_ytdlp_command() + self.command_builder.access_args()
+                       + ["-F", "--no-playlist", self.command_builder.get_url()])
+                subprocess.run(cmd, check=True, env=child_env())
             return True
         except (subprocess.CalledProcessError, OSError):
             console.print("\n[red]✗ Failed to list formats[/red]")

@@ -20,6 +20,7 @@
 - **Default save folder** set to the current user's `Videos` folder
 
 ### Changed
+- `browser-cookie3` and `cryptography` are no longer needed
 - **Max quality now means the highest resolution**. It used to prefer H.264, which usually meant 1080p on YouTube. Tick **Prefer H.264 + AAC** for the old preference
 - Files are saved as MKV when their codecs don't suit MP4
 - ffmpeg and ffprobe are required and checked for before downloading
@@ -33,6 +34,15 @@
 - Detect Videos dialog directs user to Settings for profile setup rather than hosting its own Setup button
 
 ### Fixed
+- **Logins are only sent to the site they belong to**. Cookies for every site could be sent to Vimeo
+- Browser cookies can be read again. yt-dlp was given an empty cookies file, which it rejects
+- The Windows login profile is read by opening it in its own browser, because current Chrome doesn't let other programs decrypt its cookies
+- Temporary cookie files are kept in a private folder and deleted after each download
+- When a download needs a login and none was used, the error says why
+- **The queue downloads one video at a time**. Two or more could start together
+- At most three URLs are analysed at once, so large batch files no longer start them all together
+- Cancel stops ffmpeg and other child processes, and works while a URL is being analysed
+- Removing the active download starts the next one
 - Packaged apps no longer open a second copy of themselves when looking for cookies
 - Packaged macOS app: settings and log are saved to `~/Library`, Homebrew tools are found when opened from Finder and the bundled yt-dlp gets a clean environment
 - Profile setup on macOS says to quit the browser, since closing the window left it waiting forever

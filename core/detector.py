@@ -202,6 +202,7 @@ class VimeoDetector:
             
             # Try with cookies if provided
             if self.cookies:
+                # A cookie jar, so only Vimeo's own cookies are sent to Vimeo
                 response = requests.get(check_url, cookies=self.cookies, timeout=10)
                 if response.status_code == 200:
                     return VimeoType.PUBLIC
@@ -246,7 +247,7 @@ class WebpageScraper:
         (r'(https?://[^"\'\s]+\.m3u8[^"\'\s]*)', VideoSource.DIRECT_STREAM),
     ]
 
-    def __init__(self, url: str, cookies: dict = None):
+    def __init__(self, url: str, cookies=None):
         self.url = url
         self.cookies = cookies or {}
         self.found_urls: List[Tuple[str, VideoSource]] = []

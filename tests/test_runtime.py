@@ -1,6 +1,5 @@
 """Packaged-app and macOS behaviour, simulated so it can be tested anywhere."""
 
-import os
 import sys
 from pathlib import Path
 
@@ -67,7 +66,7 @@ def test_packaged_app_never_runs_itself_for_cookies(frozen, monkeypatch):
         commands.append(cmd)
         raise OSError("not really running it")
     monkeypatch.setattr(auth.subprocess, "run", run)
-    auth.CookieManager()._extract_with_ytdlp("example.com")
+    auth.read_with_ytdlp("firefox")
     assert commands and commands[0][0] != sys.executable
 
 
@@ -111,15 +110,9 @@ def test_mac_finds_installed_browser(macos, monkeypatch):
     assert browser_detect.get_real_browser_name() == "chrome"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows reads the profile directly")
-def test_login_profile_is_passed_to_ytdlp(macos):
-    manager = auth.CookieManager()
-    assert manager.get_detection_profile_browser() is None
-    profile = browser_detect.get_detection_profile_dir()
-    assert profile == macos / "Library/Application Support/VideoDownloader/detection-profile"
-    profile.mkdir(parents=True)
-    (profile / ".profile-ready").touch()
-    assert manager.get_detection_profile_browser().endswith(f":{profile / 'Default'}")
+def test_mac_login_profile_location(macos):
+    assert browser_detect.get_detection_profile_dir() == \
+        macos / "Library/Application Support/VideoDownloader/detection-profile"
 
 
 def test_gui_logging_without_stdout(tmp_path, monkeypatch):

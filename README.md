@@ -50,7 +50,7 @@ Every finished file is checked with ffprobe before it is marked as completed. A 
 1. Go to **Settings** and click **Setup Profile** under the Login Profile section.
 2. A Chrome window opens — log in to any sites you want to download from.
 3. Close the browser when done. On macOS quit it with Cmd+Q, because closing the window leaves it running.
-4. Downloads will now use the saved session cookies automatically.
+4. Downloads will now use the saved logins automatically. If the profile has no login for a site, your normal browser is tried next.
 
 The profile persists between sessions. It is stored in:
 
@@ -188,7 +188,11 @@ The URL is for a video-only stream. The app looks for its master playlist automa
 Some sites detect automation. Close the profile browser fully between sessions. The Setup Profile button opens a plain Chrome window (no automation flags).
 
 ### "Could not extract cookies" / authentication failures
-Set up the login profile via Settings → Setup Profile. Downloads will use the saved session instead of live browser cookies.
+Set up the login profile in Settings → Setup Profile and log in to the site there. Close that browser before downloading.
+
+Chrome and Edge on Windows encrypt their cookies so that other programs may not be able to read them. The login profile avoids this. On the command line you can also log in with Firefox and use `--browser firefox`.
+
+Cookies are only sent to the site they belong to.
 
 ### URL expired or instant 403
 Direct stream URLs expire. Get a fresh URL from the source page.
@@ -211,7 +215,7 @@ video-downloader/
 │   ├── commands.py      # yt-dlp command building
 │   ├── media.py         # ffmpeg checks, muxing and verification
 │   ├── playlist.py      # HLS playlist inspection
-│   ├── auth.py          # Cookie extraction and decryption
+│   ├── auth.py          # Finding and reading login cookies
 │   └── browser_detect.py # Playwright-based video detection
 ├── gui/
 │   ├── app.py           # Main window

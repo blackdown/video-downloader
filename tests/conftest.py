@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 DURATION = 8
 HEIGHTS = (180, 360)
+REQUESTS = []
 
 
 def ffmpeg(*args):
@@ -72,6 +74,19 @@ def site(tmp_path_factory):
 @pytest.fixture(scope="session")
 def server(site):
     class Handler(http.server.SimpleHTTPRequestHandler):
+        """Serves the site. Anything under /members/ needs the login cookie."""
+
+        def do_GET(self):
+            cookie = self.headers.get("Cookie") or ""
+            REQUESTS.append((self.headers["Host"].split(":")[0], self.path, cookie))
+            if self.path.startswith("/slow"):
+                time.sleep(20)
+            if self.path.startswith("/members/"):
+                if "session=secret" not in cookie:
+                    return self.send_error(403)
+                self.path = self.path.removeprefix("/members")
+            super().do_GET()
+
         def log_message(self, *args):
             pass
 
@@ -85,3 +100,10 @@ def server(site):
 def no_proxy(monkeypatch):
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+
+@pytest.fixture
+def requests_seen():
+    """(host, path, cookies) of everything asked of the test server in this test."""
+    REQUESTS.clear()
+    return REQUESTS

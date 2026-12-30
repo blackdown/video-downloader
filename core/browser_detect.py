@@ -8,12 +8,14 @@ import re
 import sys
 import shutil
 import threading
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import List, Dict, Optional, Callable
 from dataclasses import dataclass, field
 
 from typing import TYPE_CHECKING
 
+from .auth import clear_cookie_cache
 from .runtime import child_env, is_frozen, is_macos
 
 if TYPE_CHECKING:
@@ -126,6 +128,50 @@ def is_detection_profile_setup() -> bool:
 BROWSER_CLOSE_HINT = "Quit the browser (Cmd+Q)" if is_macos() else "Close the browser"
 
 
+# Playwright starts Chrome with a stand-in for the system keychain. A profile
+# set up in ordinary Chrome can't be decrypted that way, which loses its logins.
+IGNORED_DEFAULT_ARGS = ['--enable-automation', '--use-mock-keychain', '--password-store=basic']
+
+
+def export_profile_cookies() -> List[Cookie]:
+    """
+    Read the login profile's cookies by opening it in its own browser.
+
+    Raises an exception if the profile can't be opened, for example because
+    its browser is still running.
+    """
+    if not HAS_PLAYWRIGHT:
+        raise ImportError("Playwright is not installed")
+
+    with sync_playwright() as p:
+        launch_kwargs = dict(
+            user_data_dir=str(get_detection_profile_dir()),
+            headless=True,
+            args=['--no-first-run', '--no-default-browser-check'],
+            ignore_default_args=IGNORED_DEFAULT_ARGS,
+        )
+        exe = _get_real_browser_exe()
+        if exe:
+            launch_kwargs['executable_path'] = exe
+        context = p.chromium.launch_persistent_context(**launch_kwargs)
+        try:
+            cookies = context.cookies()
+        finally:
+            context.close()
+
+    return [
+        Cookie(
+            version=0, name=c['name'], value=c['value'], port=None, port_specified=False,
+            domain=c['domain'], domain_specified=c['domain'].startswith('.'),
+            domain_initial_dot=c['domain'].startswith('.'),
+            path=c['path'], path_specified=True, secure=c['secure'],
+            expires=int(c['expires']) if c['expires'] > 0 else None,  # -1: until the browser closes
+            discard=c['expires'] <= 0, comment=None, comment_url=None, rest={},
+        )
+        for c in cookies
+    ]
+
+
 def reset_detection_profile() -> None:
     """Reset the detection profile (remove the ready marker)."""
     profile_dir = get_detection_profile_dir()
@@ -176,6 +222,7 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
             print("[Setup] Browser closed, saving profile...")
 
             (profile_dir / '.profile-ready').touch()
+            clear_cookie_cache()
             print("[Setup] Profile saved successfully!")
 
             if on_complete:
@@ -426,7 +473,7 @@ class BrowserDetector:
                             '--no-first-run',
                             '--no-default-browser-check',
                         ],
-                        ignore_default_args=['--enable-automation'],
+                        ignore_default_args=IGNORED_DEFAULT_ARGS,
                         viewport={'width': 1280, 'height': 800},
                     )
                     if exe:
@@ -450,7 +497,7 @@ class BrowserDetector:
                         args=[
                             '--disable-blink-features=AutomationControlled',
                         ],
-                        ignore_default_args=['--enable-automation'],
+                        ignore_default_args=IGNORED_DEFAULT_ARGS,
                         viewport={'width': 1280, 'height': 800},
                     )
             except Exception as e:
