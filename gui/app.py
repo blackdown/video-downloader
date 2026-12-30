@@ -38,7 +38,7 @@ class MainWindow(ctk.CTk):
 
         # Set up window
         self.title("Video Downloader")
-        self.geometry("900x600")  # Fixed size - DPI scaling breaks saved sizes
+        self.geometry("900x680")  # Fixed size - DPI scaling breaks saved sizes
         self.minsize(700, 400)
 
         # Set appearance
@@ -97,7 +97,7 @@ class MainWindow(ctk.CTk):
             hover_color="#7b6ba5",
             command=self._on_detect_videos,
         )
-        self.detect_button.grid(row=0, column=1, padx=(8, 0))
+        self.detect_button.grid(row=0, column=1, sticky="n", padx=(8, 0))
 
         # Queue list (left side)
         queue_frame = ctk.CTkFrame(self)
@@ -241,11 +241,12 @@ class MainWindow(ctk.CTk):
         """Handle URL addition (no referer)."""
         self._on_url_add_with_referer(url, filename, None)
 
-    def _on_url_add_with_referer(self, url: str, filename: Optional[str] = None, referer: Optional[str] = None) -> None:
-        """Handle URL addition with optional referer."""
+    def _on_url_add_with_referer(self, url: str, filename: Optional[str] = None, referer: Optional[str] = None,
+                                 audio_url: Optional[str] = None) -> None:
+        """Handle URL addition with optional referer and separate audio stream."""
         self.log.info(f"Adding URL: {url[:80]}" + (f" with filename: {filename}" if filename else "") + (f" referer: {referer[:60]}" if referer else ""))
         try:
-            item = self.queue_manager.add_url(url, filename, referer)
+            item = self.queue_manager.add_url(url, filename, referer, audio_url)
             self.queue_list.add_item(item)
             self._update_stream_warning(item)
         except ValueError as e:

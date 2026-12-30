@@ -42,7 +42,7 @@ class SettingsPanel(ctk.CTkFrame):
         self._create_quality_section(row=2)
 
         # Options section
-        self._create_options_section(row=4)
+        self._create_options_section(row=5)
 
         # Login profile section
         self._create_profile_section(row=10)
@@ -107,6 +107,15 @@ class SettingsPanel(ctk.CTkFrame):
             command=self._on_quality_changed,
         )
         cap_radio.pack(side="left")
+
+        self._h264_var = ctk.BooleanVar()
+        h264_check = ctk.CTkCheckBox(
+            self,
+            text="Prefer H.264 + AAC (MP4)",
+            variable=self._h264_var,
+            command=self._on_quality_changed,
+        )
+        h264_check.grid(row=row + 2, column=0, sticky="w", pady=(4, 2))
 
     def _create_options_section(self, row: int) -> None:
         """Create download options section."""
@@ -237,6 +246,7 @@ class SettingsPanel(ctk.CTkFrame):
     def _on_quality_changed(self) -> None:
         """Handle quality selection change."""
         self.settings.quality_cap_1080p = self._quality_var.get() == "1080p"
+        self.settings.prefer_h264 = self._h264_var.get()
         self._notify_changed()
 
     def _on_option_changed(self) -> None:
@@ -258,6 +268,7 @@ class SettingsPanel(ctk.CTkFrame):
 
         # Quality
         self._quality_var.set("1080p" if self.settings.quality_cap_1080p else "max")
+        self._h264_var.set(self.settings.prefer_h264)
 
         # Options
         self._fast_var.set(self.settings.fast_mode)

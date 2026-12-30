@@ -2,6 +2,7 @@
 Vimeo URL detection and video type classification.
 """
 
+import html as html_lib
 import re
 import requests
 from typing import Tuple, Optional, List
@@ -33,11 +34,12 @@ class VimeoDetector:
 
     # URL patterns
     VIMEO_URL_PATTERN = r'vimeo\.com/(?:video/)?(\d+)(?:/([a-f0-9]+))?'
+    VIMEO_HASH_PATTERN = r'[?&]h=([a-f0-9]+)'
     PLAYER_URL_PATTERN = r'player\.vimeo\.com/video/(\d+)'
     CDN_URL_PATTERN = r'vimeocdn\.com/.+\.m3u8'
     KINESCOPE_URL_PATTERN = r'kinescope\.io/([a-f0-9-]+)/media\.m3u8'
     # YouTube patterns: youtube.com/watch?v=ID, youtu.be/ID, youtube.com/embed/ID, youtube.com/shorts/ID
-    YOUTUBE_URL_PATTERN = r'(?:youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/)|youtu\.be/)([\w-]{11})'
+    YOUTUBE_URL_PATTERN = r'(?:youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/|live/)|youtu\.be/)([\w-]{11})'
     # GetCourse video hosting: vh-api-X-XX.gceuproxy.com/api/playlist/master/ID1/ID2
     GETCOURSE_URL_PATTERN = r'gceuproxy\.com/api/playlist/master/([a-f0-9]+)/([a-f0-9]+)'
     # Cloudflare Stream (Skillshare): customer-*.cloudflarestream.com/JWT/manifest/video.m3u8
@@ -59,7 +61,9 @@ class VimeoDetector:
         match = re.search(self.VIMEO_URL_PATTERN, self.url)
         if match:
             self.video_id = match.group(1)
-            self.hash = match.group(2) if match.group(2) else None
+            # Unlisted videos carry a hash, either in the path or as ?h= in embeds
+            query_hash = re.search(self.VIMEO_HASH_PATTERN, self.url)
+            self.hash = match.group(2) or (query_hash.group(1) if query_hash else None)
             self.source = VideoSource.VIMEO
             return self.video_id, self.hash
 
@@ -242,21 +246,13 @@ class WebpageScraper:
         (r'(https?://[^"\'\s]+\.m3u8[^"\'\s]*)', VideoSource.DIRECT_STREAM),
     ]
 
-    def __init__(self, url: str, cookies: dict = None, browser: str = "chrome"):
+    def __init__(self, url: str, cookies: dict = None):
         self.url = url
         self.cookies = cookies or {}
-        self.browser = browser
         self.found_urls: List[Tuple[str, VideoSource]] = []
 
     def fetch_and_scan(self) -> List[Tuple[str, VideoSource]]:
         """Fetch the webpage and scan for video URLs."""
-        # First try yt-dlp with browser cookies (handles auth better)
-        found = self._try_ytdlp_extract()
-        if found:
-            self.found_urls = found
-            return found
-
-        # Fall back to requests-based scraping
         try:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -272,60 +268,6 @@ class WebpageScraper:
             print(f"Warning: Could not fetch webpage: {e}")
             return []
 
-    def _try_ytdlp_extract(self) -> List[Tuple[str, VideoSource]]:
-        """Try to extract video URL using yt-dlp's generic extractor."""
-        import subprocess
-        import sys
-        import json
-
-        try:
-            cmd = [
-                sys.executable, "-m", "yt_dlp",
-                "--cookies-from-browser", self.browser,
-                "--dump-json",
-                "--no-download",
-                "--no-warnings",
-                "--ignore-errors",
-                "-q",
-                self.url
-            ]
-
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-
-            if result.returncode == 0 and result.stdout.strip():
-                # yt-dlp found something - parse the JSON
-                try:
-                    info = json.loads(result.stdout.strip().split('\n')[0])
-                    video_url = info.get('url') or info.get('webpage_url') or self.url
-
-                    # Determine source from the URL or extractor
-                    extractor = info.get('extractor', '').lower()
-                    if 'getcourse' in extractor or 'gceuproxy' in video_url:
-                        source = VideoSource.GETCOURSE
-                    elif 'kinescope' in extractor or 'kinescope' in video_url:
-                        source = VideoSource.KINESCOPE
-                    elif 'cloudflare' in extractor or 'cloudflarestream' in video_url:
-                        source = VideoSource.SKILLSHARE
-                    elif 'vimeo' in extractor or 'vimeo' in video_url:
-                        source = VideoSource.VIMEO
-                    elif 'youtube' in extractor or 'youtube' in video_url:
-                        source = VideoSource.YOUTUBE
-                    else:
-                        source = VideoSource.DIRECT_STREAM
-
-                    print(f"yt-dlp found video: {extractor or 'generic'}")
-                    return [(video_url, source)]
-
-                except json.JSONDecodeError:
-                    pass
-
-        except subprocess.TimeoutExpired:
-            print("Warning: yt-dlp extraction timed out")
-        except Exception as e:
-            print(f"Warning: yt-dlp extraction failed: {e}")
-
-        return []
-
     def _scan_html(self, html: str) -> List[Tuple[str, VideoSource]]:
         """Scan HTML content for video URLs."""
         found = []
@@ -336,7 +278,7 @@ class WebpageScraper:
             for url in matches:
                 # Clean up URL (remove trailing quotes, escapes)
                 url = url.rstrip('"\'\\ ')
-                url = url.replace('\\/', '/')  # Unescape JSON
+                url = html_lib.unescape(url.replace('\\/', '/'))  # Unescape JSON and &amp;
 
                 if url not in seen_urls:
                     seen_urls.add(url)

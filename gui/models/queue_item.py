@@ -37,6 +37,8 @@ class QueueItem:
     output_path: Optional[str] = None
     custom_filename: Optional[str] = None  # User-specified filename (without extension)
     referer_url: Optional[str] = None  # Source page URL used as HTTP Referer
+    audio_url: Optional[str] = None  # Separate audio stream to mux with the video
+    warning: Optional[str] = None  # Something to check about a completed download
 
     def get_platform_short(self) -> str:
         """Get short platform identifier for display."""
@@ -47,6 +49,7 @@ class QueueItem:
             "getcourse": "GC",
             "skillshare": "CF",  # Cloudflare Stream
             "direct_stream": "M3U8",
+            "webpage": "WEB",
         }
         if self.platform:
             return platform_map.get(self.platform.lower(), "??")

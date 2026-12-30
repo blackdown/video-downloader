@@ -11,15 +11,16 @@ Multi-platform video downloader with a GUI, automatic platform detection, browse
 | **Kinescope** | HLS master playlists |
 | **GetCourse** | HLS proxy streams |
 | **Skillshare** | Cloudflare Stream (requires login profile) |
-| **Patreon / Mux** | `stream.mux.com` — use Source page URL field |
+| **Patreon / Mux** | `stream.mux.com` — use Source page field |
 | **Direct HLS** | Any `.m3u8` stream URL |
+| **Other sites** | Any page yt-dlp supports: paste the page URL |
 
 ## GUI Usage
 
 Run the GUI:
 
 ```bash
-python main.py
+python video_dl_gui.py
 ```
 
 Or use the bundled `video_dl.exe` on Windows.
@@ -28,7 +29,21 @@ Or use the bundled `video_dl.exe` on Windows.
 
 Paste a video URL into the URL field and click **+ Add** (or press Enter).
 
-For direct stream URLs from sites like Patreon that restrict playback by origin, also paste the page you found the video on into the **Source page URL** field — this is sent as the HTTP `Referer` header.
+For direct stream URLs from sites like Patreon that restrict playback by origin, also paste the page you found the video on into the **Source page** field — this is sent as the HTTP `Referer` header.
+
+If a stream has its sound on a separate URL, paste that into **Audio URL** and the two are muxed for you without re-encoding.
+
+### Quality
+
+| Setting | Result |
+|---------|--------|
+| **Max** | Highest resolution available, whatever the codec. Saved as MP4 if the codecs suit it, otherwise MKV (VP9 or Opus, for example) |
+| **1080p** | The same, capped at 1080p |
+| **Prefer H.264 + AAC (MP4)** | H.264 first, even if a higher resolution exists in another codec. Best for editing and media servers |
+
+### Download checks
+
+Every finished file is checked with ffprobe before it is marked as completed. A missing segment, a lost audio track or an unreadable file is reported as an error. A video with no sound, or with audio and video of different lengths, is completed with a warning.
 
 ### Authenticated Sites (Skillshare, Patreon, etc.)
 
@@ -86,6 +101,10 @@ python video_dl.py "URL" [OPTIONS]
   -F, --list-formats     List available formats
   --no-cookies           Skip cookie extraction
   --no-progress          Disable rich progress bar
+  --h264                 Prefer H.264 + AAC in MP4 over the highest resolution
+  --max-height INTEGER   Limit the resolution, e.g. 1080
+  --audio-url TEXT       Separate audio stream to mux with a video-only URL
+  --referer TEXT         Page the video is embedded on (HTTP Referer)
 ```
 
 ---
@@ -118,19 +137,30 @@ playwright install chromium
 
 3. Run:
 ```bash
-python main.py        # GUI
-python video_dl.py    # CLI
+python video_dl_gui.py  # GUI
+python video_dl.py      # CLI
 ```
+
+---
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest tests
+```
+
+The tests generate their own streams and serve them locally, so they need ffmpeg but not the internet.
 
 ---
 
 ## Troubleshooting
 
 ### 403 Forbidden on Mux/Patreon streams
-The stream URL has an origin restriction. Paste the Patreon post URL into the **Source page URL** field — this sends it as the HTTP `Referer`.
+The stream URL has an origin restriction. Paste the Patreon post URL into the **Source page** field — this sends it as the HTTP `Referer`.
 
 ### No audio in downloaded video
-You have a video-only stream URL. You need the master playlist URL (usually contains `/primary/` and ends with `playlist.m3u8`).
+The URL is for a video-only stream. The app looks for its master playlist automatically and warns you if it can't find one. In that case use the master playlist URL (often ends with `master.m3u8` or `playlist.m3u8`) or paste the audio stream into **Audio URL**.
 
 ### Site not logging in through Setup Profile
 Some sites detect automation. Close the profile browser fully between sessions. The Setup Profile button opens a plain Chrome window (no automation flags).
@@ -147,12 +177,14 @@ Direct stream URLs expire. Get a fresh URL from the source page.
 
 ```
 video-downloader/
-├── main.py              # GUI entry point
+├── video_dl_gui.py      # GUI entry point
 ├── video_dl.py          # CLI entry point
 ├── core/
 │   ├── detector.py      # URL and platform detection
 │   ├── downloader.py    # Download orchestration
 │   ├── commands.py      # yt-dlp command building
+│   ├── media.py         # ffmpeg checks, muxing and verification
+│   ├── playlist.py      # HLS playlist inspection
 │   ├── auth.py          # Cookie extraction and decryption
 │   └── browser_detect.py # Playwright-based video detection
 ├── gui/

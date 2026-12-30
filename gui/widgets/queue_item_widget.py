@@ -127,7 +127,9 @@ class QueueItemWidget(ctk.CTkFrame):
             if self.item.eta:
                 status_text += f" | ETA: {self.item.eta}"
         elif self.item.status == QueueStatus.ERROR and self.item.error_message:
-            status_text += f": {self.item.error_message[:40]}"
+            status_text += f": {self.item.error_message[:90]}"
+        elif self.item.status == QueueStatus.COMPLETED and self.item.warning:
+            status_text += f" | Check: {self.item.warning[:90]}"
 
         self.status_label.configure(text=status_text)
 

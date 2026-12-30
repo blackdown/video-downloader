@@ -4,10 +4,13 @@ Video Downloader - CLI Tool
 Supports Vimeo, YouTube, Kinescope, GetCourse, and direct m3u8 streams.
 """
 
+import sys
+
 import click
 from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
+from core.commands import QUALITY_BEST, QUALITY_H264
 from core.downloader import VimeoDownloader
 
 console = Console()
@@ -15,7 +18,9 @@ console = Console()
 
 def download_single(url: str, password: str, output: str, name: str, browser: str,
                     profile: str, aria2: bool, fast: bool, dry_run: bool,
-                    list_formats: bool, no_cookies: bool, no_progress: bool) -> bool:
+                    list_formats: bool, no_cookies: bool, no_progress: bool,
+                    h264: bool = False, max_height: int = None,
+                    audio_url: str = None, referer: str = None) -> bool:
     """Download a single video. Returns True on success."""
 
     downloader = VimeoDownloader(
@@ -23,7 +28,9 @@ def download_single(url: str, password: str, output: str, name: str, browser: st
         password=password,
         browser=browser,
         profile=profile,
-        skip_cookies=no_cookies
+        skip_cookies=no_cookies,
+        referer_url=referer,
+        audio_url=audio_url,
     )
 
     if not downloader.analyze():
@@ -32,7 +39,8 @@ def download_single(url: str, password: str, output: str, name: str, browser: st
     if list_formats:
         return downloader.list_formats()
     else:
-        return downloader.download(output, aria2, dry_run, fast, name, show_progress=not no_progress)
+        return downloader.download(output, aria2, dry_run, fast, name, show_progress=not no_progress,
+                                   quality=QUALITY_H264 if h264 else QUALITY_BEST, max_height=max_height)
 
 
 def load_batch_file(batch_path: str) -> list:
@@ -68,7 +76,12 @@ def load_batch_file(batch_path: str) -> list:
 @click.option('--list-formats', '-F', is_flag=True, help='List available formats without downloading')
 @click.option('--no-cookies', is_flag=True, help='Skip cookie extraction (for direct m3u8 URLs or public videos)')
 @click.option('--no-progress', is_flag=True, help='Disable rich progress bar, use yt-dlp native output')
-def main(url, batch_file, password, output, name, browser, profile, aria2, fast, dry_run, list_formats, no_cookies, no_progress):
+@click.option('--h264', is_flag=True, help='Prefer H.264 + AAC in MP4 (for editing and media servers) over the highest resolution')
+@click.option('--max-height', type=int, help='Limit the resolution, e.g. 1080')
+@click.option('--audio-url', help='Separate audio stream to mux with a video-only URL')
+@click.option('--referer', help='Page the video is embedded on (sent as the HTTP Referer)')
+def main(url, batch_file, password, output, name, browser, profile, aria2, fast, dry_run, list_formats,
+         no_cookies, no_progress, h264, max_height, audio_url, referer):
     """
     Download videos from Vimeo, YouTube, Kinescope, GetCourse, or direct m3u8 streams.
 
@@ -88,7 +101,11 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
     # Validate arguments
     if not url and not batch_file:
         console.print("[red]✗ Please provide a URL or use --batch with a file[/red]")
-        return
+        sys.exit(2)
+
+    if batch_file and audio_url:
+        console.print("[red]✗ --audio-url belongs to one video, so it can't be used with --batch[/red]")
+        sys.exit(2)
 
     if url and batch_file:
         console.print("[yellow]⚠ Both URL and --batch provided. Using batch file.[/yellow]\n")
@@ -98,7 +115,7 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
         urls = load_batch_file(batch_file)
         if not urls:
             console.print("[red]✗ No valid URLs found in batch file[/red]")
-            return
+            sys.exit(1)
 
         total = len(urls)
         console.print(f"[cyan]Loaded {total} URLs from batch file[/cyan]\n")
@@ -112,7 +129,8 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
             # Don't use custom name in batch mode (would overwrite)
             success = download_single(
                 batch_url, password, output, None, browser, profile,
-                aria2, fast, dry_run, list_formats, no_cookies, no_progress
+                aria2, fast, dry_run, list_formats, no_cookies, no_progress,
+                h264, max_height, None, referer
             )
 
             if success:
@@ -128,13 +146,18 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
             title="Batch Complete",
             style="cyan"
         ))
+        if failed:
+            sys.exit(1)
 
     # Single URL mode
     else:
-        download_single(
+        success = download_single(
             url, password, output, name, browser, profile,
-            aria2, fast, dry_run, list_formats, no_cookies, no_progress
+            aria2, fast, dry_run, list_formats, no_cookies, no_progress,
+            h264, max_height, audio_url, referer
         )
+        if not success:
+            sys.exit(1)
 
 
 if __name__ == '__main__':

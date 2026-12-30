@@ -15,6 +15,7 @@ class AppSettings:
     output_folder: str = field(default_factory=lambda: str(Path.home() / "Videos"))
     temp_folder: str = ".downloading"
     quality_cap_1080p: bool = False
+    prefer_h264: bool = False  # H.264 + AAC in MP4 rather than the highest resolution
     fast_mode: bool = False
     use_aria2: bool = False
     no_cookies: bool = False
@@ -56,9 +57,3 @@ class AppSettings:
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-
-    def get_format_string(self) -> str:
-        """Get yt-dlp format string based on quality settings."""
-        if self.quality_cap_1080p:
-            return "bv*[height<=1080]+ba/b[height<=1080]"
-        return "bv*+ba/b"
