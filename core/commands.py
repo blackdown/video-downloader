@@ -35,7 +35,8 @@ def safe_filename(name: str) -> str:
     for old, new in (("<", ""), (">", ""), (":", "-"), ('"', "'"), ("/", "-"),
                      ("\\", "-"), ("|", "-"), ("?", ""), ("*", "")):
         name = name.replace(old, new)
-    return " ".join(name.split())
+    # Most systems allow 255 bytes, and yt-dlp adds to the name while it works
+    return " ".join(name.split()).encode("utf-8")[:180].decode("utf-8", "ignore").strip()
 
 
 class CommandBuilder:

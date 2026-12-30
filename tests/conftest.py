@@ -65,6 +65,10 @@ def site(tmp_path_factory):
 
     ffmpeg("-f", "lavfi", "-i", f"sine=440:d={DURATION}", "-c:a", "libopus", root / "audio.webm")
 
+    ffmpeg("-i", root / "muxed/index.m3u8", "-c", "copy", root / "clip.mp4")
+    (root / "dash").mkdir()
+    ffmpeg("-i", root / "clip.mp4", "-c", "copy", "-f", "dash", root / "dash/video.mpd")
+
     (root / "page.html").write_text(
         '<html><head><title>Lesson page</title></head><body><video>'
         '<source src="/master.m3u8" type="application/x-mpegURL"></video></body></html>')

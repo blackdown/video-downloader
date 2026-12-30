@@ -512,6 +512,9 @@ class VimeoDownloader:
                 f"{' and '.join(missing)} not found. Audio and video can't be joined or checked "
                 "without them, so please install ffmpeg and try again"))
 
+        if filename:
+            filename = self._free_name(output_path, filename)
+
         with self._cookies_file() as cookies_file:
             self.command_builder.cookies_file = cookies_file
             try:
@@ -531,6 +534,24 @@ class VimeoDownloader:
             reason = self.cookie_manager.problems[0] if self.cookie_manager.problems else "none were found for this site"
             result.error += f" (No login cookies were used: {reason})"
         return result
+
+    def _free_name(self, folder: str, filename: str) -> str:
+        """
+        A filename that no finished video in the folder is using.
+
+        yt-dlp takes a file with the right name as proof that it has already
+        downloaded this video, even when it's a different one.
+        """
+        stem = safe_filename(filename) or self.command_builder.default_basename()
+        try:
+            taken = {Path(name).stem.lower() for name in os.listdir(folder)
+                     if name.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".m4v"))}
+        except OSError:
+            return stem
+        candidate, n = stem, 2
+        while candidate.lower() in taken:
+            candidate, n = f"{stem} ({n})", n + 1
+        return candidate
 
     def _execute_separate_audio(self, output_path: str, filename: Optional[str],
                                 on_progress, on_line, options: dict) -> DownloadResult:

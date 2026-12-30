@@ -34,6 +34,11 @@
 - Detect Videos dialog directs user to Settings for profile setup rather than hosting its own Setup button
 
 ### Fixed
+- **Detect Videos** opens without an error and passes the page address, title and any separate audio to the queue
+- Detect Videos finds DASH streams, direct video files and embedded players, lists each video once and leaves out audio-only streams
+- Detect Videos no longer changes addresses containing `/en/` or `/projects` on sites other than Skillshare
+- Closing the Detect Videos window closes its browser
+- A video is no longer skipped because a different one with the same filename exists. It gets a number instead
 - **Logins are only sent to the site they belong to**. Cookies for every site could be sent to Vimeo
 - Browser cookies can be read again. yt-dlp was given an empty cookies file, which it rejects
 - The Windows login profile is read by opening it in its own browser, because current Chrome doesn't let other programs decrypt its cookies

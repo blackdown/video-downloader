@@ -359,15 +359,15 @@ class MainWindow(ctk.CTk):
             browser=self.settings.browser,
         )
 
-    def _on_detected_videos_add(self, urls: list) -> None:
+    def _on_detected_videos_add(self, videos: list) -> None:
         """Handle videos detected and selected for download."""
-        self.log.info(f"Adding {len(urls)} detected videos to queue")
+        self.log.info(f"Adding {len(videos)} detected videos to queue")
         added = 0
         errors = []
-        for url in urls:
+        for video in videos:
             try:
-                self.log.debug(f"Adding URL: {url[:100]}...")
-                item = self.queue_manager.add_url(url, None)
+                self.log.debug(f"Adding URL: {video.url[:100]}...")
+                item = self.queue_manager.add_url(video.url, video.filename, video.referer, video.audio_url)
                 self.queue_list.add_item(item)
                 added += 1
             except Exception as e:

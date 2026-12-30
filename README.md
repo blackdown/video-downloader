@@ -65,8 +65,12 @@ Chrome or Edge must be installed. The first time cookies are used on macOS, it a
 Click **Detect Videos** to open the browser scanner:
 
 1. Enter a page URL (e.g., a Skillshare class page).
-2. Click **Detect** — Chrome opens and scans network requests for video streams.
+2. Click **Detect**. Chrome or Edge opens, starts the video and steps through any list of lessons.
 3. Check the videos found and click **Add to Queue**.
+
+It finds HLS and DASH streams, direct video files and embedded Vimeo and YouTube players. Audio-only streams are left out. The page address and title go with each video, so protected streams work and files get sensible names. If the audio is a separate stream it is added automatically, or the list says **No audio found**.
+
+You can close the browser early to keep what has been found so far.
 
 This works for any site where the video URL isn't visible in the page source.
 
@@ -210,6 +214,7 @@ video-downloader/
 ├── build_exe.py         # Builds the Windows exe
 ├── core/
 │   ├── runtime.py       # Packaged/source and OS differences
+│   ├── stream_detect.py # Sorts a page's requests into videos
 │   ├── detector.py      # URL and platform detection
 │   ├── downloader.py    # Download orchestration
 │   ├── commands.py      # yt-dlp command building
