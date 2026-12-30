@@ -5,6 +5,9 @@ Course sites all build their menus differently, so this looks for the shape of
 one: rows with a title and a length ("11 min", "4:32"), or failing that a set of
 links to neighbouring pages. That part runs inside the page.
 
+A page with no player of its own can also be a list of videos, such as a
+collection of posts, where each has a page to itself.
+
 For pages without a menu, it can also count through numbered lesson addresses.
 """
 
@@ -25,12 +28,38 @@ class MenuEntry:
     heading: bool = False      # Known to open and close a group
 
 
-def read_menu(page) -> List[MenuEntry]:
-    """Every row in the page's lesson menu, or an empty list if it has none."""
-    return [MenuEntry(**entry) for entry in page.evaluate(READ_MENU)]
+def read_menu(page, allow_listing: bool = False) -> List[MenuEntry]:
+    """
+    Every row in the page's lesson menu, or an empty list if it has none.
+
+    With allow_listing, a list of videos elsewhere on the site counts too if the
+    page has no player. Otherwise they are taken for suggestions.
+    """
+    return [MenuEntry(**entry) for entry in page.evaluate(READ_MENU, allow_listing)]
 
 
-READ_MENU = r"""() => {
+def load_whole_page(page) -> bool:
+    """Scroll down and press any "Load more" button. True if there was somewhere to go."""
+    return page.evaluate(LOAD_MORE)
+
+
+LOAD_MORE = r"""() => {
+  const before = scrollY;
+  // The list may scroll inside a panel of its own
+  const panels = [...document.querySelectorAll('main, div, section, ul')].filter(e =>
+    e.scrollHeight > e.clientHeight + 50 && e.clientHeight > 300 && /auto|scroll/.test(getComputedStyle(e).overflowY));
+  let moved = false;
+  for (const e of panels) { const y = e.scrollTop; e.scrollTop = e.scrollHeight; moved = moved || e.scrollTop > y; }
+  scrollTo(0, document.documentElement.scrollHeight);
+  const more = [...document.querySelectorAll('button, [role="button"]')].find(e =>
+    /^(?:load|show|see|view) more(?: (?:posts|videos|episodes|lessons|results))?$/i.test((e.textContent || '').trim())
+    && e.getBoundingClientRect().height > 1 && !e.disabled && !e.closest('article, li'));
+  if (more) more.click();
+  return moved || scrollY > before || !!more;
+}"""
+
+
+READ_MENU = r"""(allowListing) => {
   const TIME = String.raw`(?:(?:\d{1,2}:)?\d{1,3}:\d{2}|\d+\s*(?:h|hrs?|hours?)(?:\s*\d+\s*(?:m|mins?|minutes?))?|\d+\s*(?:m|mins?|minutes?)(?:\s*\d+\s*(?:s|secs?|seconds?))?|\d+\s*(?:secs?|seconds?))`;
   const LENGTH = new RegExp(String.raw`^(?:video|lesson|lecture|duration)?[\s\W]*${TIME}\.?[\s\W]*$`, 'i');
   const ENDS_WITH_LENGTH = new RegExp(String.raw`[\s(\[|·–-]+${TIME}[)\]]?$`, 'i');
@@ -41,8 +70,10 @@ READ_MENU = r"""() => {
   document.querySelectorAll('[data-vdl]').forEach(e => e.removeAttribute('data-vdl'));
   const text = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
   const visible = e => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && getComputedStyle(e).visibility != 'hidden'; };
-  const players = [...document.querySelectorAll('video, iframe')].filter(e => {
+  let players = [...document.querySelectorAll('video, iframe')].filter(e => {
     const r = e.getBoundingClientRect(); return r.width > 200 && r.height > 100; });
+  if (players.length > 2) players = [];   // Previews in a list of videos
+  const listing = allowListing && !players.length;
   const hasPlayer = e => players.some(p => e.contains(p));
   const edge = e => !e || e == document.body || e == document.documentElement;
   const shape = e => { const s = []; for (; !edge(e); e = e.parentElement) s.push(e.tagName); return s.join('<'); };
@@ -53,16 +84,20 @@ READ_MENU = r"""() => {
   const describe = row => {
     const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
     let number = '', node;
+    const hasLink = !!row.closest('a[href]') || !!row.querySelector('a[href]:not([href^="#"])');
     while ((node = walker.nextNode())) {
       if (/^(?:SCRIPT|STYLE|SVG|NOSCRIPT)$/i.test(node.parentElement.tagName)) continue;
       let t = node.textContent.replace(/\s+/g, ' ').trim();
       if (!t || LENGTH.test(t)) continue;
+      // Where rows are links, any buttons in them are for something else
+      if (hasLink && node.parentElement.closest('button')) continue;
       if (/^\d+(?:\.\d+)*[.):]?$/.test(t)) { number = t + ' '; continue; }
       t = t.replace(ENDS_WITH_LENGTH, '').trim();
       if (!/\p{L}/u.test(t) || NOT_A_TITLE.test(t)) continue;
       const element = node.parentElement;
       // Some designs lay an empty link over the whole row
-      const link = element.closest('a[href]') || [...row.querySelectorAll('a[href]')].find(a => !text(a));
+      const links = [...row.querySelectorAll('a[href]')];
+      const link = element.closest('a[href]') || links.find(a => !text(a) || LENGTH.test(text(a)));
       let href = null;
       if (link) {
         let url; try { url = new URL(link.href); } catch { return null; }
@@ -92,7 +127,7 @@ READ_MENU = r"""() => {
     const folder = here.pathname.replace(/[^/]*$/, '');
     const near = r => r.current || (r.href && folder.length > 1 && new URL(r.href).pathname.startsWith(folder));
     // Links to somewhere quite different are suggestions, not lessons
-    return [...groups.values()].filter(g => g.length > 1 && g.some(r => !r.href || near(r)))
+    return [...groups.values()].filter(g => g.length > 1 && (listing || g.some(r => !r.href || near(r))))
       .sort((a, b) => b.length * (b.some(near) ? 3 : 1) - a.length * (a.some(near) ? 3 : 1))[0] || [];
   };
 

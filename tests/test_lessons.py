@@ -171,3 +171,27 @@ def test_same_title_in_each_chapter(course):
     assert course({"my-course/index.html": menu}, "my-course/") == [
         ("01 Introduction", "1.1"), ("02 1.2 Making Toast", "1.2"), ("03 1.3 Boiling Eggs", "1.3"),
         ("04 Introduction", "2.1"), ("05 2.2 Hands", "2.2"), ("06 3.1 Combining", "3.1")]
+
+
+def test_list_of_videos_with_no_player(course, requests_seen):
+    # Cards that link to a page each. More load on scrolling, then from a button.
+    # Each post waits to be played and has links to other posts.
+    cards = """<header><a href="/home">Home</a></header><h1>Tutorials</h1><div id="grid"></div>
+      <div style="height:900px"></div><button id="more" style="display:none" onclick="add(4); this.remove()">Load more</button><script>
+      const all = [['a', 'Muscle Light', '16:21'], ['b', 'Airbrush: part II', '14:14'], ['c', 'My Studio', '1:15:14'], ['1.1', 'Oilwash', '8:28']];
+      let shown = 0;
+      function add(to) { for (; shown < to; shown++) { const [id, title, length] = all[shown];
+        grid.insertAdjacentHTML('beforeend', `<div><div class="q"><a href="/posts/${id}?from=9"><div style="width:310px;height:175px"><span><svg></svg>${length}</span>
+          <button aria-label="Play video" onclick="event.preventDefault(); fetch('/touched-play')">P</button></div></a>
+          <div><a href="/posts/${id}?from=9"><span>${title}</span></a><p>Subtitle from 7:30</p>
+          <div><span>November 14</span><button>114</button><a href="/posts/${id}?from=9#comments">7</a></div></div></div></div>`); } }
+      add(2);
+      addEventListener('scroll', () => { if (shown == 2) setTimeout(() => { add(3); more.style.display = 'block'; }, 300); });
+      </script>"""
+    pages = {"collection/9/index.html": cards}
+    for n in ("a", "b", "c", "1.1"):
+        pages[f"posts/{n}/index.html"] = f"""{PLAYER}<button aria-label="Play" onclick="fetch('/s/{n}/m.m3u8')">Go</button>
+          <h3>Related</h3><div><div><a href="/posts/other/">Something else</a><i>3:21</i></div><div><a href="/posts/more/">And more</a><i>4:56</i></div></div>"""
+    assert course(pages, "collection/9/") == [
+        ("01 Muscle Light", "a"), ("02 Airbrush: part II", "b"), ("03 My Studio", "c"), ("04 Oilwash", "1.1")]
+    assert not [path for _, path, _ in requests_seen if any(w in path for w in ("touched", "other", "more", "home"))]

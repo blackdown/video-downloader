@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from .auth import clear_cookie_cache
 from .runtime import child_env, is_frozen, is_macos
-from .lesson_menu import MenuEntry, numbered_lessons, read_menu
+from .lesson_menu import MenuEntry, load_whole_page, numbered_lessons, read_menu
 from .stream_detect import DetectedVideo, Lesson, StreamCollector, parse_embed
 
 if TYPE_CHECKING:
@@ -591,12 +591,19 @@ class BrowserDetector:
         self._wait(page, timeout, until=lambda: self._quiet(2))
         self._update_title(page)
 
+        # On YouTube and Vimeo a list of videos is suggestions, not lessons
+        whole_course = whole_course and not parse_embed(page.url)
+        if whole_course and self._collector.count == 0:
+            listing = self._read_listing(page, progress)
+            if listing:
+                self._scan_listing(page, listing, progress)
+                return
+
         if not videos:
             progress("Trying to start the video...")
             self._start_playback(page)
 
-        # On YouTube and Vimeo a list of videos is suggestions, not lessons
-        if whole_course and not parse_embed(page.url):
+        if whole_course:
             page_title = self._title[0]
             if not self._scan_lessons(page, progress):
                 self._scan_numbers(page, url, page_title, progress)
@@ -636,6 +643,49 @@ class BrowserDetector:
             except Exception:
                 continue
         return self._wait(page, 3000, until=found)
+
+    def _read_listing(self, page: "Page", progress: Callable[[str], None]) -> List[MenuEntry]:
+        """The videos on a page that only links to them, or an empty list for any other page."""
+        def is_listing(entries: List[MenuEntry]) -> bool:
+            linked = sum(1 for e in entries if e.href)
+            return linked > 1 and linked > 0.7 * len(entries) and not any(e.heading for e in entries)
+
+        found: Dict[str, MenuEntry] = {}
+        idle = 0
+        while idle < 2 and len(found) < MAX_MENU_ENTRIES:
+            entries = self._read_menu(page, allow_listing=True)
+            if not found and not is_listing(entries):
+                return []
+            # Keep what was seen earlier: long lists can drop what has scrolled away
+            new = {e.href: e for e in entries if e.href and e.href not in found}
+            found.update(new)
+            progress(f"Found a list of {len(found)} videos...")
+            try:
+                moved = load_whole_page(page)
+            except Exception as e:
+                if "has been closed" in str(e):
+                    raise
+                break
+            idle = 0 if new and moved else idle + 1
+            self._wait(page, 1500)
+        return list(found.values())[:MAX_MENU_ENTRIES]
+
+    def _scan_listing(self, page: "Page", listing: List[MenuEntry], progress: Callable[[str], None]) -> None:
+        """
+        Visit the page of each video in a list.
+
+        The list is settled first. Those pages often have lists of their own, which
+        would lead away from the one that was asked for.
+        """
+        print(f"[Detect] This page is a list of {len(listing)} videos")
+        found = 0
+        for position, entry in enumerate(listing, 1):
+            progress(f"{position} of {len(listing)}: {entry.title[:50]} ({len(self._collector.videos)} found)")
+            if self._visit(page, entry, [], Lesson(position, entry.title)) == "lesson":
+                found += 1
+            else:
+                print(f"[Detect] No video found for: {entry.title}")
+        print(f"[Detect] Visited {len(listing)} pages, {found} with a video")
 
     def _scan_lessons(self, page: "Page", progress: Callable[[str], None]) -> int:
         """
@@ -743,16 +793,16 @@ class BrowserDetector:
         else:
             count_up(visit)
 
-    def _read_menu(self, page: "Page") -> List[MenuEntry]:
+    def _read_menu(self, page: "Page", allow_listing: bool = False) -> List[MenuEntry]:
         try:
-            return read_menu(page)
+            return read_menu(page, allow_listing)
         except Exception as e:
             if "has been closed" in str(e):
                 raise
             # The page was changing: give it a moment
             self._wait(page, 1000)
             try:
-                return read_menu(page)
+                return read_menu(page, allow_listing)
             except Exception as again:
                 print(f"[Detect] Could not read the menu: {str(again).splitlines()[0]}")
                 return []

@@ -4,6 +4,7 @@
 
 ### Added
 - **Whole courses**: Detect Videos recognises a menu of lessons on most course sites, opens folded chapters and visits every lesson. It can also count through numbered lesson addresses
+- **Lists of videos**: Detect Videos opens every video on a page that only links to them, such as a Patreon collection
 - **Lesson names and numbers**: files from a course are named after their lessons and numbered in order
 - **Automatic builds**: GitHub tests every push and builds the Windows and macOS apps. `--self-test` checks a finished app
 - **macOS app build** (`build_macos.sh`), brought over from the `mac` branch. It now supports Apple Silicon as well as Intel Homebrew and includes video detection

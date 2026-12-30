@@ -87,7 +87,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             header_frame,
-            text="Enter the address of a video or course page",
+            text="Enter the address of a video, course or collection",
             font=ctk.CTkFont(size=12),
         ).pack(side="left")
 
@@ -118,7 +118,7 @@ class VideoDetectDialog(ctk.CTkToplevel):
         self._whole_course = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             input_frame,
-            text="Get every lesson if the page has a menu of them",
+            text="Get every video if the page has a list or menu of them",
             variable=self._whole_course,
             font=ctk.CTkFont(size=12),
             checkbox_width=20,

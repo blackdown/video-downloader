@@ -65,7 +65,8 @@ Chrome or Edge must be installed. The first time cookies are used on macOS, it a
 Click **Detect Videos** to open the browser scanner:
 
 1. Enter a page URL (e.g., a Skillshare class page).
-2. Click **Detect**. Chrome or Edge opens, starts the video and visits every lesson in the page's menu, opening folded chapters as it goes. Untick **Get every lesson** if you only want the one on the page. A long course takes a while, and **Stop** keeps what has been found so far.
+2. Click **Detect**. Chrome or Edge opens, starts the video and visits every lesson in the page's menu, opening folded chapters as it goes. Untick **Get every video** if you only want the one on the page. A long course takes a while, and **Stop** keeps what has been found so far.
+   - A page that is only a list of videos, such as a Patreon collection, works too. It scrolls down to load the whole list then opens each one.
    - Files are named after their lessons. The site's own numbers are used if it has them (`1.2 Making Toast`), otherwise they are added in menu order (`01 Welcome`).
    - If there is no menu but the address has a lesson number in it, such as `lesson_id=1.3`, it counts through those instead.
 3. Check the videos found and click **Add to Queue**.
