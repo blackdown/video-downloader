@@ -1,251 +1,167 @@
 # Video Downloader
 
-Multi-platform video downloader with a GUI, automatic platform detection, browser-based video scanning, and authenticated site support.
+A desktop app for Windows and Mac that saves online videos to your computer. Paste a link, or point it at a page and let it find the videos for you. There is a command line version too.
 
-## GUI Usage
+It works with many video sites, embedded players and direct stream links. Sites change often and some protect their videos, so the simplest way to find out whether one works is to try it. It doesn't remove DRM.
 
-Run the GUI:
+Please only download videos you have the right to keep.
+
+## What it does
+
+- **Finds videos on a page**, including whole courses and pages that list lots of videos, then names and numbers the files to match
+- **Joins separate video and audio streams** without re-encoding
+- **Checks every finished file**, so a damaged download or missing sound isn't reported as a success
+- **Uses your own logins** for sites where you are a member
+- **Leaves room on your connection** with a steady speed limit
+- **Queues downloads** and lets you export the list for later or for another computer
+
+## Install
+
+Download the app from the [Releases](../../releases) page. yt-dlp and ffmpeg are included. You also need Chrome or Edge for finding videos on a page and for logging in to sites.
+
+### Windows
+
+Download `VideoDownloader.exe` and run it. There is nothing to install. Windows may warn you the first time because the app isn't signed.
+
+### Mac
+
+Download `VideoDownloader-macOS.zip`, unzip it and move the app to Applications. It is for Apple Silicon.
+
+The app isn't notarised by Apple, so macOS may block it the first time. To allow it:
 
 ```bash
-python video_dl_gui.py
+xattr -dr com.apple.quarantine "/Applications/Video Downloader.app"
 ```
 
-Or open `Video Downloader.app` on macOS or the bundled exe on Windows.
+## Using the app
 
-### Adding a URL
+### Download from a link
 
-Paste a video URL into the URL field and click **+ Add** (or press Enter).
+1. Paste the link into the top box and click **+ Add**.
+2. The download starts by itself. Click **Open Folder** to see the finished file.
 
-For direct stream URLs from sites like Patreon that restrict playback by origin, also paste the page you found the video on into the **Source page** field — this is sent as the HTTP `Referer` header.
+The other boxes are optional:
 
-If a stream has its sound on a separate URL, paste that into **Audio URL** and the two are muxed for you without re-encoding.
+| Box | When to use it |
+|-----|----------------|
+| **Source page** | The page the video is on. Some direct stream links only work with it |
+| **Audio URL** | The sound, if it is a separate stream |
+| **Filename** | A name of your own |
+
+To add several links at once, put them in a text file with one per line and click **Batch File**. Lines starting with `#` are ignored.
+
+### Find the videos on a page
+
+1. Set up the login profile first (see below). You only need to do this once.
+2. Click **Detect Videos**, paste the page address and click **Detect**. A browser opens and plays each video briefly to find it.
+3. Check the list and click **Add to Queue**.
+
+If the page has a menu of lessons or is a list of videos, the app visits each one. Untick **Get every video if the page has a list or menu of them** to get only the video on that page. A long list takes a while, and **Stop** keeps what it has found so far.
+
+### Sites that need a login
+
+1. Click **Setup Profile** and log in to the sites you use.
+2. Close that browser before you download. On a Mac, quit it with Cmd+Q.
+
+Your logins stay on your computer and are only sent to the site they belong to. On a Mac, you may be asked to allow access to the keychain the first time.
 
 ### Quality
 
 | Setting | Result |
 |---------|--------|
-| **Max** | Highest resolution available, whatever the codec. Saved as MP4 if the codecs suit it, otherwise MKV (VP9 or Opus, for example) |
-| **1080p** | The same, capped at 1080p |
-| **Prefer H.264 + AAC (MP4)** | H.264 first, even if a higher resolution exists in another codec. Best for editing and media servers |
+| **Max** | The highest resolution, whatever the codec. Saved as MP4 where possible, otherwise MKV |
+| **1080p** | The same, up to 1080p |
+| **Prefer H.264 + AAC (MP4)** | Chooses H.264 even if another codec has a higher resolution. Best for editing and media servers |
 
-### Download checks
+### Speed limit
 
-Every finished file is checked with ffprobe before it is marked as completed. A missing segment, a lost audio track or an unreadable file is reported as an error. A video with no sound, or with audio and video of different lengths, is completed with a warning.
+The limit starts at 20 Mbit/s so that other devices aren't slowed down. About half of what a speed test shows is a good setting. You can change it during a download, but turning it on or off waits for the next one.
 
-### Authenticated Sites (Skillshare, Patreon, etc.)
+**Fast mode** opens more connections and takes a bigger share from other devices. It has no effect while there is a limit.
 
-1. Go to **Settings** and click **Setup Profile** under the Login Profile section.
-2. A Chrome window opens — log in to any sites you want to download from.
-3. Close the browser when done. On macOS quit it with Cmd+Q, because closing the window leaves it running.
-4. Downloads will now use the saved logins automatically. If the profile has no login for a site, your normal browser is tried next.
+### Save the queue
 
-The profile persists between sessions. It is stored in:
+**Export** saves the unfinished videos to a file and **Import** adds them back. Stream links can expire, and some give access to members-only videos, so be careful who you share the file with.
 
-- Windows: `%LOCALAPPDATA%\VideoDownloader\detection-profile`
-- macOS: `~/Library/Application Support/VideoDownloader/detection-profile`
-- Linux: `~/.local/share/VideoDownloader/detection-profile`
+## If something goes wrong
 
-Chrome or Edge must be installed. The first time cookies are used on macOS, it asks for permission to read the browser's "Safe Storage" keychain entry.
+| Problem | What to try |
+|---------|-------------|
+| Access denied or a 403 error | Put the page address in **Source page**. If the site needs a login, use **Setup Profile** |
+| A link that used to work has stopped | Stream links expire. Get a new one from the page |
+| No sound | Use the main playlist link, or paste the audio stream into **Audio URL** |
+| Every link gives the same video | Use **Detect Videos**, as the site only changes the video inside a browser |
+| A site has stopped working | Download the latest version of the app |
 
-### Detect Videos from a Page
+**View Log** shows what happened in detail.
 
-Click **Detect Videos** to open the browser scanner:
+## Command line
 
-1. Enter a page URL (e.g., a Skillshare class page).
-2. Click **Detect**. Chrome or Edge opens, starts the video and visits every lesson in the page's menu, opening folded chapters as it goes. Untick **Get every video** if you only want the one on the page. A long course takes a while, and **Stop** keeps what has been found so far.
-   - A page that is only a list of videos, such as a Patreon collection, works too. It scrolls down to load the whole list then opens each one.
-   - Files are named after their lessons. The site's own numbers are used if it has them (`1.2 Making Toast`), otherwise they are added in menu order (`01 Welcome`).
-   - If there is no menu but the address has a lesson number in it, such as `lesson_id=1.3`, it counts through those instead.
-3. Check the videos found and click **Add to Queue**.
-
-It finds HLS and DASH streams, direct video files and embedded Vimeo and YouTube players. Audio-only streams are left out. The page address and title go with each video, so protected streams work and files get sensible names. If the audio is a separate stream it is added automatically, or the list says **No audio found**.
-
-You can close the browser early to keep what has been found so far.
-
-This works for any site where the video URL isn't visible in the page source.
-
-### Queue Controls
-
-| Button | Action |
-|--------|--------|
-| **Start** | Start/resume downloading |
-| **Pause** | Stop starting new downloads (current download finishes) |
-| **Cancel** | Cancel all active downloads |
-| **Clear Done** | Remove completed/error/cancelled items |
-| **Open Folder** | Open the output folder in Explorer |
-
-### Sharing the Connection
-
-Without a limit, a download uses all the bandwidth it can get. The app starts with a **Speed limit** of 20 Mbit/s to leave some for everything else in the building. You can change it in Settings: about half to two thirds of your line speed is a good start. The command line has no limit unless you add `--limit`. You can change a limit during a download, but turning one on or off only applies from the next download (or click **Cancel** then **Start**). Speeds are shown in Mbit/s so they can be compared with a speed test. **Fast mode** opens more connections, which takes a bigger share from other devices. It has no effect when there is a limit.
-
-If the output folder is on a network drive, videos are put together on this computer and copied across once at the end.
-
-### Batch Files
-
-Click **Batch File** to load a `.txt` file with one URL per line. Lines starting with `#` are ignored.
-
-### Saving the Queue
-
-**Export** saves the unfinished videos in the queue, with their names, source pages and separate audio links. **Import** adds them back later or on another computer. Some sites' stream links expire, so an old export may need a fresh Detect Videos scan. Stream links can also contain access to members-only videos, so take care who you share the file with.
-
----
-
-## CLI Usage
+Run it from source, as described below:
 
 ```bash
-python video_dl.py "URL" [OPTIONS]
+python video_dl.py "https://example.com/video" -o Videos
 ```
 
-### Options
+Useful options:
 
-```
-  -B, --batch TEXT       Batch file with URLs (one per line)
-  -p, --password TEXT    Password for password-protected Vimeo videos
-  -o, --output TEXT      Output directory (default: current directory)
-  -n, --name TEXT        Output filename (without extension)
-  -b, --browser TEXT     Browser for cookies (chrome/firefox/edge)
-  --profile TEXT         Browser profile name (e.g. "Profile 1")
-  --aria2                Use aria2c for faster downloads
-  -f, --fast             16 connections instead of 4
-  --limit MBITS          Most bandwidth to use, in Mbit/s
-  --dry-run              Print command without running it
-  -F, --list-formats     List available formats
-  --no-cookies           Skip cookie extraction
-  --no-progress          Disable rich progress bar
-  --h264                 Prefer H.264 + AAC in MP4 over the highest resolution
-  --max-height INTEGER   Limit the resolution, e.g. 1080
-  --audio-url TEXT       Separate audio stream to mux with a video-only URL
-  --referer TEXT         Page the video is embedded on (HTTP Referer)
-```
+| Option | What it does |
+|--------|--------------|
+| `-B`, `--batch FILE` | Download every link in a text file |
+| `-n`, `--name NAME` | Choose the filename |
+| `-p`, `--password TEXT` | Password for a protected video |
+| `--h264` | Prefer H.264 + AAC in MP4 |
+| `--max-height 1080` | Limit the resolution |
+| `--limit 20` | Limit the speed in Mbit/s. There is no limit without it |
+| `--referer URL` | The page the video is on |
+| `--audio-url URL` | A separate audio stream to join |
 
----
+`python video_dl.py --help` lists the rest.
 
-## Installation
+## For developers
 
-### macOS: Standalone App
+### Run from source
 
-Download `VideoDownloader-macOS.zip` from the [Releases](../../releases) page. It is for Apple Silicon Macs, and yt-dlp and ffmpeg are included. Unzip it and move the app to Applications. The app isn't notarised by Apple, so macOS may block it the first time. To allow it:
-```bash
-xattr -dr com.apple.quarantine "/Applications/Video Downloader.app"
-```
-
-To build it yourself:
+You need Python 3 and ffmpeg (`winget install ffmpeg` or `brew install ffmpeg python-tk`).
 
 ```bash
-brew install ffmpeg
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt pyinstaller
-./build_macos.sh
-open "dist/Video Downloader.app"
-```
-
-The app is built for the type of Mac you build it on. An Intel build also runs on Apple Silicon through Rosetta. If Python was installed with Homebrew you may also need `brew install python-tk`.
-
-Settings are kept in `~/Library/Application Support/Video Downloader/` and the log in `~/Library/Logs/Video Downloader/`.
-
-### Windows: Standalone Executable
-
-Download the exe from the [Releases](../../releases) page. yt-dlp and ffmpeg are included.
-
-To build it yourself:
-```powershell
-pip install -r requirements.txt pyinstaller
-python build_exe.py --no-chromium
-```
-
-Leave out `--no-chromium` to include a browser for computers without Chrome or Edge.
-
-### Automatic Builds
-
-GitHub tests every push on Windows, macOS and Linux, then builds the Windows and macOS (Apple Silicon) apps and checks that they work. To get one, open the latest run under [Actions](../../actions) and download it from **Artifacts**. You need to be signed in to GitHub and builds are kept for 14 days.
-
-To check an app on your own computer, run it with `--self-test report.txt`.
-
-### Run from Source
-
-1. Install ffmpeg (`winget install ffmpeg`, `brew install ffmpeg` or your package manager).
-
-2. Create a virtual environment and install dependencies:
-```bash
-python -m venv .venv
-.venv\Scripts\activate       # Windows
-source .venv/bin/activate    # macOS/Linux
-
+python3 -m venv .venv
+source .venv/bin/activate    # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-playwright install chromium
+python video_dl_gui.py
 ```
 
-3. Run:
-```bash
-python video_dl_gui.py  # GUI
-python video_dl.py      # CLI
-```
-
----
-
-## Tests
+### Test
 
 ```bash
 pip install pytest
 python -m pytest tests
 ```
 
-The tests generate their own streams and serve them locally, so they need ffmpeg but not the internet.
+The tests make their own streams, so they don't use any real sites.
 
----
+### Build
 
-## Troubleshooting
+Windows:
 
-### 403 Forbidden on Mux/Patreon streams
-The stream URL has an origin restriction. Paste the Patreon post URL into the **Source page** field — this sends it as the HTTP `Referer`.
-
-### No audio in downloaded video
-The URL is for a video-only stream. The app looks for its master playlist automatically and warns you if it can't find one. In that case use the master playlist URL (often ends with `master.m3u8` or `playlist.m3u8`) or paste the audio stream into **Audio URL**.
-
-### Site not logging in through Setup Profile
-Some sites detect automation. Close the profile browser fully between sessions. The Setup Profile button opens a plain Chrome window (no automation flags).
-
-### "Could not extract cookies" / authentication failures
-Set up the login profile in Settings → Setup Profile and log in to the site there. Close that browser before downloading.
-
-Chrome and Edge on Windows encrypt their cookies so that other programs may not be able to read them. The login profile avoids this. On the command line you can also log in with Firefox and use `--browser firefox`.
-
-Cookies are only sent to the site they belong to.
-
-### URL expired or instant 403
-Direct stream URLs expire. Get a fresh URL from the source page.
-
----
-
-## Project Structure
-
-```
-video-downloader/
-├── video_dl_gui.py      # GUI entry point
-├── video_dl.py          # CLI entry point
-├── build_macos.sh       # Builds the macOS app
-├── video_dl_gui.spec    # PyInstaller settings for the macOS app
-├── build_exe.py         # Builds the Windows exe
-├── core/
-│   ├── runtime.py       # Packaged/source and OS differences
-│   ├── stream_detect.py # Sorts a page's requests into videos
-│   ├── throttle.py      # Steady speed limit for downloads
-│   ├── lesson_menu.py   # Finds the menu of lessons on a course page
-│   ├── detector.py      # URL and platform detection
-│   ├── downloader.py    # Download orchestration
-│   ├── commands.py      # yt-dlp command building
-│   ├── media.py         # ffmpeg checks, muxing and verification
-│   ├── playlist.py      # HLS playlist inspection
-│   ├── auth.py          # Finding and reading login cookies
-│   └── browser_detect.py # Playwright-based video detection
-├── gui/
-│   ├── app.py           # Main window
-│   ├── managers/        # Queue, workers, events
-│   ├── models/          # Settings, queue item dataclasses
-│   └── widgets/         # UI components
-└── requirements.txt
+```powershell
+pip install -r requirements.txt pyinstaller
+python build_exe.py --no-chromium
 ```
 
-## License
+Mac:
 
-MIT License
+```bash
+brew install ffmpeg
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt pyinstaller
+./build_macos.sh
+```
+
+GitHub also tests and builds both apps when code is pushed. They are under **Artifacts** on each run in [Actions](../../actions) for 14 days. To check a finished app, run it with `--self-test report.txt`.
+
+Changes are listed in the [changelog](CHANGELOG.md).
+
+## Licence
+
+MIT
