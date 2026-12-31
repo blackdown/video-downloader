@@ -1,167 +1,226 @@
 """
-Browser cookie extraction and authentication handling.
+Finding login cookies: the app's own login profile, then the user's browser.
+
+Cookies are always kept with the site they belong to. They are read with
+yt-dlp or by the browser itself, never decrypted here, because browsers change
+how they encrypt them.
 """
 
+import atexit
 import os
 import shutil
-import tempfile
-import sqlite3
 import subprocess
 import sys
-import json
-import base64
-import ctypes
-import ctypes.wintypes
-from typing import Optional, Dict
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.cookiejar import LoadError, MozillaCookieJar
 from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlparse
 
-try:
-    import browser_cookie3
-    HAS_BROWSER_COOKIE3 = True
-except ImportError:
-    HAS_BROWSER_COOKIE3 = False
+from .runtime import child_env, get_ytdlp_command, no_window_flags
 
-
-def _dpapi_decrypt(data: bytes) -> bytes:
-    """Decrypt data using Windows DPAPI (no pywin32 required)."""
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [('cbData', ctypes.wintypes.DWORD),
-                    ('pbData', ctypes.POINTER(ctypes.c_char))]
-    p = ctypes.create_string_buffer(data, len(data))
-    blobin = DATA_BLOB(len(data), p)
-    blobout = DATA_BLOB()
-    if not ctypes.windll.crypt32.CryptUnprotectData(
-            ctypes.byref(blobin), None, None, None, None, 0, ctypes.byref(blobout)):
-        raise ctypes.WinError()
-    result = ctypes.string_at(blobout.pbData, blobout.cbData)
-    ctypes.windll.kernel32.LocalFree(blobout.pbData)
-    return result
+# Reading cookies can mean starting a browser, so remember the answer for a
+# while: enough for a batch of URLs, but short so that a new login is noticed.
+# Failures are kept only briefly, because closing the browser may fix them.
+CACHE_SECONDS = 60
+FAILURE_CACHE_SECONDS = 20
 
 
-def extract_detection_profile_cookies(domain: Optional[str] = None) -> Dict[str, str]:
-    """
-    Extract cookies directly from the dedicated detection profile.
-    Works even when Chrome is running (uses a temp copy of the DB).
-    """
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    except ImportError:
-        print("Warning: cryptography package not installed, cannot extract detection profile cookies")
-        return {}
+# Short links redirect to the site that has the login
+SHORT_LINKS = {"youtu.be": "www.youtube.com"}
 
-    try:
-        from core.browser_detect import get_detection_profile_dir, is_detection_profile_setup
-    except ImportError:
+
+@dataclass
+class CookieAccess:
+    """Cookies from one place, and how to hand them to yt-dlp."""
+    label: str
+    jar: MozillaCookieJar
+    browser_arg: Optional[str] = None  # --cookies-from-browser value, if yt-dlp can read them itself
+
+    def matches(self, url: str) -> bool:
+        """True if any of these cookies would be sent to this site."""
+        host = (urlparse(url).hostname or "").lower()
+        host = SHORT_LINKS.get(host, host)
+        return any(_domain_matches(host, cookie.domain) for cookie in self.jar)
+
+    @contextmanager
+    def ytdlp_file(self) -> Iterator[Optional[str]]:
+        """A cookies file for yt-dlp that exists only inside the with block."""
+        if self.browser_arg:
+            yield None  # No need to write anything to disk
+            return
+        path = _new_temp_path()
         try:
-            from .browser_detect import get_detection_profile_dir, is_detection_profile_setup
-        except ImportError:
-            return {}
-
-    if not is_detection_profile_setup():
-        print(f"[Cookies] Detection profile not set up yet")
-        return {}
-
-    profile_dir = get_detection_profile_dir()
-    print(f"[Cookies] Extracting from detection profile for domain: {domain}")
-    local_state_path = profile_dir / 'Local State'
-
-    # Chrome stores cookies in Default/Cookies or Default/Network/Cookies
-    cookies_candidates = [
-        profile_dir / 'Default' / 'Network' / 'Cookies',
-        profile_dir / 'Default' / 'Cookies',
-    ]
-    cookies_path = next((p for p in cookies_candidates if p.exists()), None)
-
-    if not local_state_path.exists() or not cookies_path:
-        print(f"[Cookies] Detection profile cookies not found at {profile_dir}")
-        return {}
-
-    try:
-        # Get AES key from Local State (encrypted with DPAPI)
-        with open(local_state_path, encoding='utf-8') as f:
-            local_state = json.load(f)
-        encrypted_key_b64 = local_state.get('os_crypt', {}).get('encrypted_key', '')
-        if not encrypted_key_b64:
-            return {}
-        encrypted_key = base64.b64decode(encrypted_key_b64)
-        # First 5 bytes are the literal "DPAPI" prefix
-        aes_key = _dpapi_decrypt(encrypted_key[5:])
-
-        # Copy DB to temp location to avoid SQLite lock conflicts
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.db') as tf:
-            temp_db = tf.name
-        shutil.copy2(str(cookies_path), temp_db)
-
-        cookies: Dict[str, str] = {}
-        total = matched = decrypted = 0
-        last_err = None
-        try:
-            conn = sqlite3.connect(f'file:{temp_db}?mode=ro', uri=True)
-            cursor = conn.cursor()
-            cursor.execute("SELECT host_key, name, encrypted_value FROM cookies")
-            rows = cursor.fetchall()
-            total = len(rows)
-            for host, name, encrypted_value in rows:
-                if domain:
-                    cookie_host = host.lstrip('.')
-                    if not (domain == cookie_host or domain.endswith('.' + cookie_host)):
-                        continue
-                matched += 1
-                try:
-                    ev = bytes(encrypted_value)
-                    if ev[:3] in (b'v10', b'v11', b'v20'):
-                        iv = ev[3:15]
-                        payload = ev[15:]
-                        value = AESGCM(aes_key).decrypt(iv, payload, None).decode('utf-8')
-                    elif os.name == 'nt' and ev:
-                        value = _dpapi_decrypt(ev).decode('utf-8')
-                    else:
-                        continue
-                    cookies[name] = value
-                    decrypted += 1
-                except Exception as e:
-                    last_err = e
-                    continue
-            conn.close()
+            self.jar.save(path, ignore_discard=True, ignore_expires=True)
+            yield path
         finally:
-            try:
-                os.unlink(temp_db)
-            except Exception:
-                pass
-
-        print(f"[Cookies] DB: {total} total, {matched} matched domain, {decrypted} decrypted" +
-              (f" (last decrypt error: {last_err})" if last_err and decrypted == 0 else ""))
-        return cookies
-
-    except Exception as e:
-        print(f"[Cookies] Detection profile extraction failed: {e}")
-        return {}
+            _delete_temp(path)
 
 
-def write_cookies_to_netscape_file(cookies: Dict[str, str], domain: str) -> Optional[str]:
-    """Write cookies dict to a Netscape-format temp file for yt-dlp --cookies."""
-    if not cookies:
-        return None
+def _domain_matches(host: str, cookie_domain: str) -> bool:
+    """www.example.com gets cookies set for .example.com, but not the reverse."""
+    domain = cookie_domain.lstrip(".").lower()
+    return host == domain or host.endswith("." + domain)
+
+
+# Cookie files hold logins in plain text, so they go in a folder only this user
+# can open, and are cleared on exit in case the app is closed mid-download
+_temp_folder: Optional[str] = None
+
+
+def _new_temp_path() -> str:
+    """Path for a new cookies file. The file itself isn't created."""
+    global _temp_folder
+    if _temp_folder is None or not os.path.isdir(_temp_folder):
+        _temp_folder = tempfile.mkdtemp(prefix="vdl-cookies-")
+        atexit.register(shutil.rmtree, _temp_folder, ignore_errors=True)
+    return os.path.join(_temp_folder, f"{uuid.uuid4().hex}.txt")
+
+
+def _delete_temp(path: str) -> None:
     try:
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as f:
-            f.write("# Netscape HTTP Cookie File\n")
-            for name, value in cookies.items():
-                # domain  include_subdomains  path  secure  expiry  name  value
-                f.write(f".{domain}\tTRUE\t/\tTRUE\t2147483647\t{name}\t{value}\n")
-            return f.name
+        os.unlink(path)
+    except OSError:
+        pass  # Never written, or still in use: the folder is cleared on exit
+
+
+def _load_jar(path: str) -> MozillaCookieJar:
+    jar = MozillaCookieJar()
+    jar.load(path, ignore_discard=True, ignore_expires=True)
+    for cookie in jar:
+        if cookie.expires == 0:  # yt-dlp's way of writing "until the browser closes"
+            cookie.expires, cookie.discard = None, True
+    return jar
+
+
+def read_with_ytdlp(browser_arg: str) -> Tuple[Optional[MozillaCookieJar], str]:
+    """Read a browser's cookies using yt-dlp. Returns (jar, problem)."""
+    path = _new_temp_path()
+    try:
+        # yt-dlp needs a URL. This one isn't valid, so nothing is contacted.
+        result = subprocess.run(
+            [*get_ytdlp_command(), "--ignore-config", "--cookies-from-browser", browser_arg,
+             "--cookies", path, "--simulate", "--no-warnings", "-q", "data:,"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            env=child_env(), creationflags=no_window_flags(),
+        )
+        if os.path.exists(path):
+            return _load_jar(path), ""
+        errors = [line[6:].strip() for line in result.stderr.splitlines() if line.startswith("ERROR:")]
+        return None, errors[0] if errors else "yt-dlp could not read the cookies"
+    except subprocess.TimeoutExpired:
+        return None, "Reading the browser's cookies took too long"
+    except (OSError, LoadError) as e:
+        return None, f"Could not read the browser's cookies: {e}"
+    finally:
+        _delete_temp(path)
+
+
+def read_with_browser() -> Tuple[Optional[MozillaCookieJar], str]:
+    """Ask the browser itself for the login profile's cookies. Returns (jar, problem)."""
+    from .browser_detect import export_profile_cookies
+    try:
+        jar = MozillaCookieJar()
+        for cookie in export_profile_cookies():
+            jar.set_cookie(cookie)
+        return jar, ""
     except Exception as e:
-        print(f"[Cookies] Failed to write cookies file: {e}")
-        return None
+        return None, f"Could not open the login profile: {str(e).splitlines()[0] if str(e) else e!r}"
+
+
+_cache: Dict[tuple, Tuple[float, Optional[CookieAccess], str]] = {}
+_cache_lock = threading.Lock()
+
+
+def clear_cookie_cache() -> None:
+    """Forget cookies already read, for example after logging in again."""
+    _cache.clear()  # No lock: that could make the window wait for a browser
+
+
+def _cached(key: tuple, read) -> Tuple[Optional[CookieAccess], str]:
+    # Hold the lock while reading, so a batch of URLs reads the cookies once
+    with _cache_lock:
+        expires, access, problem = _cache.get(key, (0, None, ""))
+        if time.monotonic() >= expires:
+            access, problem = read()
+            lifetime = CACHE_SECONDS if access else FAILURE_CACHE_SECONDS
+            _cache[key] = (time.monotonic() + lifetime, access, problem)
+        return access, problem
 
 
 class CookieManager:
-    """Manage browser cookies for Vimeo authentication."""
-    
+    """Choose the right cookies for a URL."""
+
     def __init__(self, browser: str = "chrome", profile: Optional[str] = None):
         self.browser = browser.lower()
         self.profile = profile
-        self._cookies = None
-        
+        self.problems: List[str] = []  # Why cookies couldn't be read, if they couldn't
+
+    def for_url(self, url: str) -> Optional[CookieAccess]:
+        """
+        Cookies for the site in this URL, or None.
+
+        The login profile comes first because it was set up for this app.
+        """
+        self.problems = []
+        for source in (self._login_profile, self._browser):
+            access, problem = source()
+            if access and access.matches(url):
+                return access
+            if problem:
+                self.problems.append(problem)
+        if os.name == "nt" and self.browser in ("chrome", "edge"):
+            # Its cookies are encrypted so that other programs can't read them
+            self.problems.insert(0, f"{self.browser.title()} on Windows may not share its logins. "
+                                    "Use Setup Profile in Settings, or --browser firefox on the command line")
+        return None
+
+    def _login_profile(self) -> Tuple[Optional[CookieAccess], str]:
+        from .browser_detect import (
+            get_detection_profile_dir, get_real_browser_name, is_detection_profile_setup,
+        )
+        if not is_detection_profile_setup():
+            return None, ""
+
+        browser_arg = f"{get_real_browser_name()}:{get_detection_profile_dir() / 'Default'}"
+
+        def with_ytdlp():
+            jar, problem = read_with_ytdlp(browser_arg)
+            return (CookieAccess("login profile", jar, browser_arg) if jar else None), problem
+
+        def with_browser():
+            jar, problem = read_with_browser()
+            return (CookieAccess("login profile", jar) if jar else None), problem
+
+        def read():
+            # Current Chrome on Windows only lets Chrome itself decrypt its cookies.
+            # Elsewhere yt-dlp can do it without opening a browser.
+            methods = (with_browser, with_ytdlp) if os.name == "nt" else (with_ytdlp, with_browser)
+            problems = []
+            for method in methods:
+                access, problem = method()
+                if access:
+                    return access, ""
+                if problem:
+                    problems.append(problem)
+            return None, problems[0] if problems else "The login profile has no cookies"
+
+        return _cached(("login profile",), read)
+
+    def _browser(self) -> Tuple[Optional[CookieAccess], str]:
+        browser_arg = self.get_cookie_string_for_ytdlp()
+
+        def read():
+            jar, problem = read_with_ytdlp(browser_arg)
+            return (CookieAccess(self.browser, jar, browser_arg) if jar else None), problem
+
+        return _cached(("browser", browser_arg), read)
+
     def get_chrome_profile_number(self) -> Optional[str]:
         """
         Auto-detect Chrome profile number.
@@ -169,180 +228,35 @@ class CookieManager:
         """
         if self.profile:
             return self.profile
-            
+
         # Try to find Chrome user data directory
         if os.name == 'nt':  # Windows
             base_path = Path(os.environ.get('LOCALAPPDATA', '')) / 'Google' / 'Chrome' / 'User Data'
         elif os.name == 'posix':
-            import sys
             if 'darwin' in sys.platform:  # macOS
                 base_path = Path.home() / 'Library' / 'Application Support' / 'Google' / 'Chrome'
             else:  # Linux
                 base_path = Path.home() / '.config' / 'google-chrome'
         else:
             return None
-        
+
         # Check for profiles
         if not base_path.exists():
             return None
-            
+
         # Look for Default first, then Profile directories
         if (base_path / 'Default').exists():
             return 'Default'
-        
+
         # Find numbered profiles
         for i in range(1, 20):
             profile_path = base_path / f'Profile {i}'
             if profile_path.exists():
                 return f'Profile {i}'
-        
+
         return None
-    
-    def extract_cookies(self, domain: Optional[str] = None) -> Optional[Dict]:
-        """Extract cookies from browser.
 
-        Args:
-            domain: Optional domain to filter cookies. If None, gets all cookies.
-        """
-        # Try yt-dlp extraction first (most reliable on Windows)
-        cookies = self._extract_with_ytdlp(domain)
-        if cookies:
-            self._cookies = cookies
-            return cookies
-
-        # Fall back to browser_cookie3
-        if HAS_BROWSER_COOKIE3:
-            cookies = self._extract_with_browser_cookie3(domain)
-            if cookies:
-                self._cookies = cookies
-                return cookies
-
-        # Last resort: try the dedicated detection profile
-        if domain:
-            cookies = extract_detection_profile_cookies(domain)
-            if cookies:
-                self._cookies = cookies
-                return cookies
-
-        print("Warning: Could not extract cookies")
-        return {}
-
-    def get_detection_profile_cookies_file(self, domain: str) -> Optional[str]:
-        """
-        Write detection profile cookies for a domain to a temp Netscape cookies file.
-        Returns the file path (caller is responsible for cleanup), or None if unavailable.
-        """
-        cookies = extract_detection_profile_cookies(domain)
-        if not cookies:
-            return None
-        return write_cookies_to_netscape_file(cookies, domain)
-
-    def _extract_with_ytdlp(self, domain: Optional[str] = None) -> Dict:
-        """Extract cookies using yt-dlp (handles Chrome encryption on Windows)."""
-        try:
-            # Create a temp file for cookies
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-                cookie_file = f.name
-
-            # Use yt-dlp to export cookies to Netscape format
-            browser_arg = self.browser
-            if self.profile:
-                browser_arg = f"{self.browser}:{self.profile}"
-
-            # Use the target domain URL so yt-dlp exports the right cookies
-            target_url = f"https://{domain}/" if domain else "https://example.com"
-
-            cmd = [
-                sys.executable, "-m", "yt_dlp",
-                "--cookies-from-browser", browser_arg,
-                "--cookies", cookie_file,
-                "--skip-download",
-                "--no-warnings",
-                "--ignore-errors",
-                "-q",
-                target_url
-            ]
-
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-
-            # Check for common errors
-            if result.stderr:
-                if "Could not copy" in result.stderr and "cookie database" in result.stderr:
-                    print(f"Warning: Cannot access {self.browser} cookies - browser may be running. Close it and try again.")
-                    return {}
-
-            # Parse the Netscape cookie file
-            cookies = {}
-            if os.path.exists(cookie_file):
-                with open(cookie_file, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line or line.startswith('#'):
-                            continue
-                        parts = line.split('\t')
-                        if len(parts) >= 7:
-                            cookie_domain = parts[0]
-                            name = parts[5]
-                            value = parts[6]
-                            # Filter by domain if specified
-                            if domain is None or domain in cookie_domain:
-                                cookies[name] = value
-
-                os.unlink(cookie_file)
-
-            if cookies:
-                print(f"Extracted {len(cookies)} cookies via yt-dlp")
-
-            return cookies
-
-        except Exception as e:
-            error_msg = str(e)
-            if "Could not copy" in error_msg and "cookie database" in error_msg:
-                print(f"Warning: Cannot access browser cookies - browser may be running. Close {self.browser} and try again.")
-            else:
-                print(f"Warning: yt-dlp cookie extraction failed: {e}")
-            # Clean up temp file if it exists
-            try:
-                if 'cookie_file' in locals() and os.path.exists(cookie_file):
-                    os.unlink(cookie_file)
-            except:
-                pass
-            return {}
-
-    def _extract_with_browser_cookie3(self, domain: Optional[str] = None) -> Dict:
-        """Extract cookies using browser_cookie3 library."""
-        try:
-            if self.browser == "chrome":
-                cookie_jar = browser_cookie3.chrome(domain_name=domain) if domain else browser_cookie3.chrome()
-            elif self.browser == "firefox":
-                cookie_jar = browser_cookie3.firefox(domain_name=domain) if domain else browser_cookie3.firefox()
-            elif self.browser == "edge":
-                cookie_jar = browser_cookie3.edge(domain_name=domain) if domain else browser_cookie3.edge()
-            else:
-                return {}
-
-            # Convert to dict
-            cookies = {}
-            for cookie in cookie_jar:
-                cookies[cookie.name] = cookie.value
-
-            return cookies
-
-        except Exception as e:
-            print(f"Warning: browser_cookie3 extraction failed: {e}")
-            return {}
-    
     def get_cookie_string_for_ytdlp(self) -> str:
         """Get the cookie browser string for yt-dlp --cookies-from-browser flag."""
-        if self.browser == "chrome":
-            profile = self.get_chrome_profile_number()
-            if profile:
-                return f"chrome:{profile}"
-            return "chrome"
-        elif self.browser == "firefox":
-            # Firefox doesn't need profile specification for default profile
-            return "firefox"
-        elif self.browser == "edge":
-            return "edge"
-        else:
-            return self.browser
+        profile = self.get_chrome_profile_number() if self.browser == "chrome" else self.profile
+        return f"{self.browser}:{profile}" if profile else self.browser

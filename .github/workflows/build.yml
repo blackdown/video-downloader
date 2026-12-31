@@ -1,0 +1,109 @@
+name: Test and build
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  linux:
+    name: Linux tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg xvfb
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q -rs --tb=short tests
+      - name: Self-test from source
+        run: xvfb-run -a python video_dl_gui.py --self-test report.txt
+
+  windows:
+    name: Windows app
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - name: Get ffmpeg
+        run: |
+          python -c "import build_exe; build_exe.download_ffmpeg()"
+          Add-Content $env:GITHUB_PATH (Resolve-Path bundle\ffmpeg-*).Path
+      - run: python -m pytest -q -rs --tb=short tests
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: python build_exe.py --no-chromium
+      - name: Self-test the finished app
+        if: ${{ !cancelled() }}
+        run: |
+          # Take the build's own tools off the PATH, so only bundled ones can be used
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike '*bundle\ffmpeg*' }) -join ';'
+          $app = Start-Process dist\VideoDownloader.exe -ArgumentList '--self-test','report.txt' -PassThru
+          $null = $app.Handle
+          if (-not $app.WaitForExit(300000)) { $app.Kill(); Get-Content report.txt; throw 'Self-test timed out' }
+          Get-Content report.txt
+          exit $app.ExitCode
+      - uses: actions/upload-artifact@v5
+        with:
+          name: VideoDownloader-Windows
+          path: dist/VideoDownloader.exe
+          retention-days: 14
+
+  macos:
+    name: macOS app (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # The app's version comes from the newest tag
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: brew install ffmpeg
+      - run: |
+          python -m venv venv
+          venv/bin/pip install -r requirements.txt pytest pyinstaller
+      - run: venv/bin/python -m pytest -q -rs --tb=short tests
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: ./build_macos.sh
+      - name: Self-test the finished app
+        if: ${{ !cancelled() }}
+        run: |
+          # Hide Homebrew's ffmpeg and its libraries, so only bundled ones can be used
+          brew unlink ffmpeg
+          mv "$(brew --cellar)/ffmpeg" /tmp/hidden-ffmpeg
+          "dist/Video Downloader.app/Contents/MacOS/Video Downloader" --self-test report.txt & app=$!
+          for _ in $(seq 300); do kill -0 $app 2>/dev/null || break; sleep 1; done
+          if kill -0 $app 2>/dev/null; then kill $app; cat report.txt; echo "Self-test timed out"; exit 1; fi
+          code=0; wait $app || code=$?
+          cat report.txt
+          exit $code
+      - name: Zip
+        run: ditto -c -k --keepParent "dist/Video Downloader.app" VideoDownloader-macOS.zip
+      - uses: actions/upload-artifact@v5
+        with:
+          name: VideoDownloader-macOS
+          path: VideoDownloader-macOS.zip
+          retention-days: 14

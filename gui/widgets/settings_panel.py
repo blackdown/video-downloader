@@ -9,6 +9,9 @@ from typing import Callable
 from ..models.settings import AppSettings
 
 
+SPEED_LIMITS = (0, 5, 10, 20, 30, 50, 75, 100, 200, 500)  # Mbit/s
+
+
 class SettingsPanel(ctk.CTkFrame):
     """
     Settings panel with output folder, quality, and download options.
@@ -42,7 +45,7 @@ class SettingsPanel(ctk.CTkFrame):
         self._create_quality_section(row=2)
 
         # Options section
-        self._create_options_section(row=4)
+        self._create_options_section(row=5)
 
         # Login profile section
         self._create_profile_section(row=10)
@@ -62,6 +65,8 @@ class SettingsPanel(ctk.CTkFrame):
 
         entry = ctk.CTkEntry(frame, height=28)
         entry.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        for event in ("<Return>", "<FocusOut>"):  # Typed or pasted
+            entry.bind(event, lambda _: self._save_folder(entry, setting_key))
 
         browse_btn = ctk.CTkButton(
             frame,
@@ -108,6 +113,15 @@ class SettingsPanel(ctk.CTkFrame):
         )
         cap_radio.pack(side="left")
 
+        self._h264_var = ctk.BooleanVar()
+        h264_check = ctk.CTkCheckBox(
+            self,
+            text="Prefer H.264 + AAC (MP4)",
+            variable=self._h264_var,
+            command=self._on_quality_changed,
+        )
+        h264_check.grid(row=row + 2, column=0, sticky="w", pady=(4, 2))
+
     def _create_options_section(self, row: int) -> None:
         """Create download options section."""
         label = ctk.CTkLabel(
@@ -120,11 +134,23 @@ class SettingsPanel(ctk.CTkFrame):
         self._fast_var = ctk.BooleanVar()
         fast_check = ctk.CTkCheckBox(
             self,
-            text="Fast mode (32 fragments)",
+            text="Fast mode (more connections)",
             variable=self._fast_var,
             command=self._on_option_changed,
         )
         fast_check.grid(row=row + 1, column=0, sticky="w", pady=2)
+
+        limit_frame = ctk.CTkFrame(self, fg_color="transparent")
+        limit_frame.grid(row=row + 2, column=0, sticky="w", pady=(4, 2))
+        ctk.CTkLabel(limit_frame, text="Speed limit:").pack(side="left", padx=(0, 8))
+        self._limit_menu = ctk.CTkOptionMenu(
+            limit_frame,
+            values=[self._limit_text(n) for n in SPEED_LIMITS],
+            command=self._on_limit_changed,
+            width=120,
+            height=26,
+        )
+        self._limit_menu.pack(side="left")
 
         # Cookies section
         cookies_label = ctk.CTkLabel(
@@ -132,7 +158,7 @@ class SettingsPanel(ctk.CTkFrame):
             text="Authentication:",
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        cookies_label.grid(row=row + 2, column=0, sticky="w", pady=(12, 2))
+        cookies_label.grid(row=row + 3, column=0, sticky="w", pady=(12, 2))
 
         self._use_cookies_var = ctk.BooleanVar()
         cookies_check = ctk.CTkCheckBox(
@@ -141,7 +167,7 @@ class SettingsPanel(ctk.CTkFrame):
             variable=self._use_cookies_var,
             command=self._on_option_changed,
         )
-        cookies_check.grid(row=row + 3, column=0, sticky="w", pady=2)
+        cookies_check.grid(row=row + 4, column=0, sticky="w", pady=2)
 
     def _create_profile_section(self, row: int) -> None:
         """Create login profile section."""
@@ -208,10 +234,10 @@ class SettingsPanel(ctk.CTkFrame):
 
     def _on_setup_profile(self) -> None:
         """Launch the profile setup browser."""
-        from core.browser_detect import setup_detection_profile, reset_detection_profile
+        from core.browser_detect import BROWSER_CLOSE_HINT, setup_detection_profile, reset_detection_profile
         reset_detection_profile()
         self._profile_btn.configure(state="disabled", text="Setting up...")
-        self._profile_status_label.configure(text="Profile: browser open — log in then close it", text_color="gray60")
+        self._profile_status_label.configure(text=f"Log in, then: {BROWSER_CLOSE_HINT}", text_color="gray60")
 
         def on_complete(success: bool, message: str):
             self.after(0, lambda: self._on_setup_complete(success, message))
@@ -221,6 +247,18 @@ class SettingsPanel(ctk.CTkFrame):
     def _on_setup_complete(self, success: bool, message: str) -> None:
         self._profile_btn.configure(state="normal")
         self._refresh_profile_status()
+
+    def _save_folder(self, entry: ctk.CTkEntry, setting_key: str) -> None:
+        """Use a folder that was typed or pasted. Windows copies paths in quotes."""
+        folder = entry.get().strip().strip('"')
+        if not folder:
+            folder = getattr(self.settings, setting_key)  # Put the old one back
+        if folder != entry.get():
+            entry.delete(0, "end")
+            entry.insert(0, folder)
+        if folder != getattr(self.settings, setting_key):
+            setattr(self.settings, setting_key, folder)
+            self._notify_changed()
 
     def _browse_folder(self, entry: ctk.CTkEntry, setting_key: str) -> None:
         """Open folder browser dialog."""
@@ -237,12 +275,22 @@ class SettingsPanel(ctk.CTkFrame):
     def _on_quality_changed(self) -> None:
         """Handle quality selection change."""
         self.settings.quality_cap_1080p = self._quality_var.get() == "1080p"
+        self.settings.prefer_h264 = self._h264_var.get()
         self._notify_changed()
 
     def _on_option_changed(self) -> None:
         """Handle option checkbox change."""
         self.settings.fast_mode = self._fast_var.get()
         self.settings.no_cookies = not self._use_cookies_var.get()  # Inverted
+        self._notify_changed()
+
+    @staticmethod
+    def _limit_text(megabits: int) -> str:
+        return f"{megabits} Mbit/s" if megabits else "None"
+
+    def _on_limit_changed(self, text: str) -> None:
+        """Handle a new speed limit."""
+        self.settings.speed_limit = int(text.split()[0]) if text != "None" else 0
         self._notify_changed()
 
     def _notify_changed(self) -> None:
@@ -258,9 +306,11 @@ class SettingsPanel(ctk.CTkFrame):
 
         # Quality
         self._quality_var.set("1080p" if self.settings.quality_cap_1080p else "max")
+        self._h264_var.set(self.settings.prefer_h264)
 
         # Options
         self._fast_var.set(self.settings.fast_mode)
+        self._limit_menu.set(self._limit_text(self.settings.speed_limit))
         self._use_cookies_var.set(not self.settings.no_cookies)  # Inverted
 
     def get_settings(self) -> AppSettings:

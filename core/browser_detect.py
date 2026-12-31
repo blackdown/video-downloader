@@ -8,25 +8,42 @@ import re
 import sys
 import shutil
 import threading
+import time
+from collections import deque
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import List, Dict, Optional, Callable
-from dataclasses import dataclass, field
 
 from typing import TYPE_CHECKING
 
+from .auth import clear_cookie_cache
+from .runtime import child_env, is_frozen, is_macos
+from .lesson_menu import MenuEntry, load_whole_page, numbered_lessons, read_menu
+from .stream_detect import DetectedVideo, Lesson, StreamCollector, parse_embed
+
 if TYPE_CHECKING:
-    from playwright.sync_api import Request
+    from playwright.sync_api import Page, Request, Response
 
 
 def _setup_bundled_browsers():
     """Set up Playwright browsers path for bundled exe."""
-    if getattr(sys, 'frozen', False):
-        # Running as bundled exe
-        exe_dir = Path(sys.executable).parent
-        browsers_dir = exe_dir / "playwright-browsers"
-        if browsers_dir.exists() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+    if not is_frozen() or "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+        return
+
+    # When packaged, Playwright only looks inside the app unless told otherwise,
+    # so fall back to where "playwright install" puts browsers
+    if sys.platform == 'win32':
+        installed = Path(os.environ.get('LOCALAPPDATA', '')) / 'ms-playwright'
+    elif is_macos():
+        installed = Path.home() / 'Library' / 'Caches' / 'ms-playwright'
+    else:
+        installed = Path.home() / '.cache' / 'ms-playwright'
+
+    for browsers_dir in (Path(sys.executable).parent / "playwright-browsers", installed):
+        if browsers_dir.exists():
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
-            print(f"[Playwright] Using bundled browsers: {browsers_dir}")
+            print(f"[Playwright] Using browsers in: {browsers_dir}")
+            return
 
 
 def _get_real_browser_exe() -> Optional[str]:
@@ -44,8 +61,13 @@ def _get_real_browser_exe() -> Optional[str]:
             Path(os.environ.get('PROGRAMFILES(X86)', 'C:\\Program Files (x86)')) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe',
             Path(os.environ.get('PROGRAMFILES', 'C:\\Program Files')) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe',
         ]
+    elif is_macos():
+        candidates = [
+            folder / f'{name}.app' / 'Contents' / 'MacOS' / name
+            for name in ('Google Chrome', 'Microsoft Edge')
+            for folder in (Path('/Applications'), Path.home() / 'Applications')
+        ]
     else:
-        import shutil
         for cmd in ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium']:
             found = shutil.which(cmd)
             if found:
@@ -58,6 +80,14 @@ def _get_real_browser_exe() -> Optional[str]:
             print(f"[Detect] Using browser: {p}")
             return str(p)
     return None
+
+
+def get_real_browser_name() -> str:
+    """yt-dlp's name for the browser that _get_real_browser_exe() finds."""
+    exe = Path(_get_real_browser_exe() or '').name.lower()
+    if 'edge' in exe:
+        return 'edge'
+    return 'chromium' if 'chromium' in exe else 'chrome'
 
 
 # Set up browsers path before importing playwright
@@ -82,6 +112,8 @@ def get_detection_profile_dir() -> Path:
     # Store in user's app data
     if os.name == 'nt':
         base = Path(os.environ.get('LOCALAPPDATA', Path.home()))
+    elif is_macos():
+        base = Path.home() / 'Library' / 'Application Support'
     else:
         base = Path.home() / '.local' / 'share'
     return base / 'VideoDownloader' / 'detection-profile'
@@ -92,6 +124,55 @@ def is_detection_profile_setup() -> bool:
     profile_dir = get_detection_profile_dir()
     # Check for a marker file that indicates setup is complete
     return (profile_dir / '.profile-ready').exists()
+
+
+# Closing the last window doesn't quit an app on macOS, and setup only
+# finishes once the browser has quit
+BROWSER_CLOSE_HINT = "Quit the browser (Cmd+Q)" if is_macos() else "Close the browser"
+
+
+# Playwright starts Chrome with a stand-in for the system keychain. A profile
+# set up in ordinary Chrome can't be decrypted that way, which loses its logins.
+IGNORED_DEFAULT_ARGS = ['--enable-automation', '--use-mock-keychain', '--password-store=basic']
+
+
+def export_profile_cookies() -> List[Cookie]:
+    """
+    Read the login profile's cookies by opening it in its own browser.
+
+    Raises an exception if the profile can't be opened, for example because
+    its browser is still running.
+    """
+    if not HAS_PLAYWRIGHT:
+        raise ImportError("Playwright is not installed")
+
+    with sync_playwright() as p:
+        launch_kwargs = dict(
+            user_data_dir=str(get_detection_profile_dir()),
+            headless=True,
+            args=['--no-first-run', '--no-default-browser-check'],
+            ignore_default_args=IGNORED_DEFAULT_ARGS,
+        )
+        exe = _get_real_browser_exe()
+        if exe:
+            launch_kwargs['executable_path'] = exe
+        context = p.chromium.launch_persistent_context(**launch_kwargs)
+        try:
+            cookies = context.cookies()
+        finally:
+            context.close()
+
+    return [
+        Cookie(
+            version=0, name=c['name'], value=c['value'], port=None, port_specified=False,
+            domain=c['domain'], domain_specified=c['domain'].startswith('.'),
+            domain_initial_dot=c['domain'].startswith('.'),
+            path=c['path'], path_specified=True, secure=c['secure'],
+            expires=int(c['expires']) if c['expires'] > 0 else None,  # -1: until the browser closes
+            discard=c['expires'] <= 0, comment=None, comment_url=None, rest={},
+        )
+        for c in cookies
+    ]
 
 
 def reset_detection_profile() -> None:
@@ -127,7 +208,7 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
         print("")
         print("=" * 50)
         print("SETUP: Log in to your video sites in the browser window.")
-        print("Close the browser window when you're done.")
+        print(f"{BROWSER_CLOSE_HINT} when you're done.")
         print("=" * 50)
 
         try:
@@ -138,12 +219,13 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
                 '--no-first-run',
                 '--no-default-browser-check',
                 'about:blank',
-            ])
+            ], env=child_env())
             print(f"[Setup] Browser open (PID {proc.pid}). Waiting for close...")
             proc.wait()
             print("[Setup] Browser closed, saving profile...")
 
             (profile_dir / '.profile-ready').touch()
+            clear_cookie_cache()
             print("[Setup] Profile saved successfully!")
 
             if on_complete:
@@ -160,35 +242,19 @@ def setup_detection_profile(on_complete: Optional[Callable[[bool, str], None]] =
     return thread
 
 
-@dataclass
-class DetectedVideo:
-    """Represents a detected video URL."""
-    url: str
-    source: str  # e.g., "cloudflare", "vimeo", "youtube", "m3u8"
-    quality: Optional[str] = None  # e.g., "1080p", "720p"
-    is_master: bool = True  # True if this is a master playlist (has audio)
-    title: Optional[str] = None
-    page_url: Optional[str] = None
+# Enough for any course, but stops a page that keeps growing
+MAX_MENU_ENTRIES = 500
+
+
+class DetectionStopped(Exception):
+    """The person pressed Stop or closed the window."""
 
 
 class BrowserDetector:
     """
-    Detects video URLs by intercepting browser network requests.
-    Uses Playwright with existing browser profiles to access authenticated pages.
+    Detects videos by watching the network requests of a real browser.
+    Uses Playwright with the login profile to access authenticated pages.
     """
-
-    # URL patterns to capture
-    VIDEO_PATTERNS = [
-        (r'cloudflarestream\.com/[^/]+/manifest/video\.m3u8', 'cloudflare'),
-        (r'stream\.mux\.com/[^"\'\s?]+\.m3u8', 'mux'),
-        (r'player\.vimeo\.com/video/\d+', 'vimeo'),
-        (r'vimeocdn\.com/.*\.m3u8', 'vimeo'),
-        (r'youtube\.com/watch\?v=', 'youtube'),
-        (r'googlevideo\.com/.*\.m3u8', 'youtube'),
-        (r'kinescope\.io/[^/]+/media\.m3u8', 'kinescope'),
-        (r'gceuproxy\.com/api/playlist/master/', 'getcourse'),
-        (r'\.m3u8(?:\?|$)', 'generic'),
-    ]
 
     def __init__(self, browser: str = "chrome", headless: bool = False):
         """
@@ -200,11 +266,22 @@ class BrowserDetector:
         """
         self.browser = browser.lower()
         self.headless = headless
-        self._detected_videos: List[DetectedVideo] = []
-        self._seen_urls: set = set()
-        self._page_title: Optional[str] = None
-        self._progress_callback: Optional[Callable[[str], None]] = None
-        self._video_found_callback: Optional[Callable[["DetectedVideo"], None]] = None
+        self._stop = threading.Event()
+        self._discard = False  # Stopped because nobody wants the results
+        self._responses: deque = deque()   # Waiting to be looked at
+        self._titles: Dict[str, tuple] = {}  # Request URL -> (page title, lesson)
+        self._title: tuple = (None, None)
+        self._last_request = 0.0
+        self._collector = StreamCollector()
+
+    def stop(self, discard: bool = False) -> None:
+        """
+        Stop detecting and close the browser. Safe to call from another thread.
+
+        What has been found is still reported, unless it is to be discarded.
+        """
+        self._discard = discard
+        self._stop.set()
 
     def get_browser_profile_path(self) -> Optional[str]:
         """Get the path to the browser's user data directory."""
@@ -251,12 +328,12 @@ class BrowserDetector:
             # macOS/Linux paths
             home = Path.home()
             if self.browser == "chrome":
-                if os.name == 'darwin':
+                if is_macos():
                     path = home / 'Library' / 'Application Support' / 'Google' / 'Chrome'
                 else:
                     path = home / '.config' / 'google-chrome'
             elif self.browser == "firefox":
-                if os.name == 'darwin':
+                if is_macos():
                     path = home / 'Library' / 'Application Support' / 'Firefox' / 'Profiles'
                 else:
                     path = home / '.mozilla' / 'firefox'
@@ -272,50 +349,69 @@ class BrowserDetector:
             return str(path) if path.exists() else None
 
     def _handle_request(self, request: "Request") -> None:
-        """Handle intercepted network request."""
-        url = request.url
+        """Note what was playing when a request was made, as its response may come much later."""
+        self._last_request = time.monotonic()
+        self._titles.setdefault(request.url, self._title)
 
-        # Skip if already seen
-        if url in self._seen_urls:
-            return
+    def _handle_response(self, response: "Response") -> None:
+        # Reading a response has to wait until the browser is idle
+        self._responses.append(response)
 
-        # Check against patterns
-        for pattern, source in self.VIDEO_PATTERNS:
-            if re.search(pattern, url, re.IGNORECASE):
-                self._seen_urls.add(url)
+    def _process_responses(self) -> None:
+        """Pass everything fetched so far to the collector."""
+        while self._responses:
+            response = self._responses.popleft()
+            try:
+                if response.status not in (200, 206, 304):
+                    continue
+                request = response.request
+                frame_url, page_url = "", None
+                try:
+                    frame = request.frame
+                    frame_url = frame.url
+                    page_url = frame.page.url if frame == frame.page.main_frame else None
+                except Exception:
+                    pass  # Requests made by a service worker have no frame
 
-                # Determine if this is a master playlist
-                is_master = True
-                quality = None
+                title, lesson = self._titles.get(request.url, (None, None))
+                title = title or self._title[0]
+                # Inside an embedded player, the player's own address is what counts
+                referer = page_url or request.headers.get("referer") or frame_url or None
 
-                if 'cloudflarestream' in url:
-                    # Master playlists end with /manifest/video.m3u8
-                    is_master = url.endswith('/manifest/video.m3u8')
-                    if not is_master:
-                        # Try to extract quality from URL
-                        if '_r' in url:
-                            # Quality info might be in the filename
-                            pass
+                if request.resource_type == "document":
+                    top_level = page_url is not None
+                    parent = None if top_level else frame.parent_frame.url
+                    self._collector.add_document(response.url, title, lesson, referer=parent)
+                else:
+                    self._collector.add_response(
+                        response.url, response.headers.get("content-type", ""), request.resource_type,
+                        response.text, title, lesson, referer, frame_url)
+            except Exception as e:
+                if "has been closed" in str(e):
+                    raise
+                print(f"[Detect] Could not check a request: {str(e).splitlines()[0] if str(e) else e!r}")
 
-                video = DetectedVideo(
-                    url=url,
-                    source=source,
-                    is_master=is_master,
-                    quality=quality,
-                    title=self._page_title,
-                    page_url=None,  # Will be set after detection
-                )
-                self._detected_videos.append(video)
-                print(f"[Detect] Found video #{len(self._detected_videos)}: {source} - {url[:80]}...")
+    def _wait(self, page: "Page", milliseconds: int, until: Optional[Callable[[], bool]] = None) -> bool:
+        """Let the page run while looking at what it fetches. True if until() came true."""
+        end = time.monotonic() + milliseconds / 1000
+        while True:
+            if self._stop.is_set():
+                raise DetectionStopped()
+            page.wait_for_timeout(150)
+            self._process_responses()
+            if until and until():
+                return True
+            if time.monotonic() >= end:
+                return False
 
-                if self._progress_callback:
-                    self._progress_callback(f"Found {len(self._detected_videos)} video(s)")
+    def _quiet(self, seconds: float) -> bool:
+        return time.monotonic() - self._last_request > seconds
 
-                # Real-time callback for UI updates
-                if self._video_found_callback:
-                    self._video_found_callback(video)
-
-                break
+    def _update_title(self, page: "Page") -> None:
+        try:
+            self._title = (page.title() or None, None)
+        except Exception:
+            pass  # The page is changing
 
     def detect_videos(
         self,
@@ -323,7 +419,8 @@ class BrowserDetector:
         timeout: int = 15000,
         progress_callback: Optional[Callable[[str], None]] = None,
         video_found_callback: Optional[Callable[["DetectedVideo"], None]] = None,
-        use_dedicated_profile: bool = True
+        use_dedicated_profile: bool = True,
+        whole_course: bool = True,
     ) -> List[DetectedVideo]:
         """
         Detect video URLs on a page by intercepting network requests.
@@ -334,6 +431,7 @@ class BrowserDetector:
             progress_callback: Optional callback for progress updates
             video_found_callback: Optional callback when a video is found (for real-time UI)
             use_dedicated_profile: Use the app's dedicated profile (doesn't require closing browser)
+            whole_course: Visit every lesson in the page's menu, if it has one
 
         Returns:
             List of detected video URLs
@@ -344,11 +442,8 @@ class BrowserDetector:
                 "Install it with: pip install playwright && playwright install chromium"
             )
 
-        self._detected_videos = []
-        self._seen_urls = set()
-        self._page_title = None
-        self._progress_callback = progress_callback
-        self._video_found_callback = video_found_callback
+        progress = progress_callback or (lambda message: None)
+        self._collector = StreamCollector(on_change=video_found_callback)
 
         # Determine which profile to use
         if use_dedicated_profile:
@@ -359,8 +454,7 @@ class BrowserDetector:
                     "Detection profile not set up yet.\n"
                     "Click 'Setup Profile' to log in first."
                 )
-            if progress_callback:
-                progress_callback("Launching detection browser...")
+            progress("Launching detection browser...")
         else:
             profile_path = self.get_browser_profile_path()
             if not profile_path:
@@ -369,8 +463,7 @@ class BrowserDetector:
                     f"Make sure {self.browser.title()} is installed and has been run at least once.\n"
                     f"Or try a different browser (Chrome/Edge) in settings."
                 )
-            if progress_callback:
-                progress_callback(f"Launching {self.browser}...")
+            progress(f"Launching {self.browser}...")
 
         with sync_playwright() as p:
             if HAS_STEALTH:
@@ -385,7 +478,7 @@ class BrowserDetector:
                     if exe:
                         print(f"[Detect] Launching with real browser: {exe}")
                     else:
-                        print(f"[Detect] Launching Playwright Chromium (no real browser found)...")
+                        print("[Detect] Launching Playwright Chromium (no real browser found)...")
                     launch_kwargs = dict(
                         user_data_dir=profile_path,
                         headless=self.headless,
@@ -394,7 +487,7 @@ class BrowserDetector:
                             '--no-first-run',
                             '--no-default-browser-check',
                         ],
-                        ignore_default_args=['--enable-automation'],
+                        ignore_default_args=IGNORED_DEFAULT_ARGS,
                         viewport={'width': 1280, 'height': 800},
                     )
                     if exe:
@@ -418,7 +511,7 @@ class BrowserDetector:
                         args=[
                             '--disable-blink-features=AutomationControlled',
                         ],
-                        ignore_default_args=['--enable-automation'],
+                        ignore_default_args=IGNORED_DEFAULT_ARGS,
                         viewport={'width': 1280, 'height': 800},
                     )
             except Exception as e:
@@ -446,178 +539,331 @@ class BrowserDetector:
                     raise
 
             try:
-                # Create a new page for detection
+                # Watch every tab and frame, in case the video opens in a new one
+                browser.on("request", self._handle_request)
+                browser.on("response", self._handle_response)
                 page = browser.new_page()
-                print(f"[Detect] Created new page (total: {len(browser.pages)})")
-
-                # Intercept network requests
-                page.on("request", self._handle_request)
-
-                # Normalize URL - remove /en/ prefix which can cause redirect issues
-                normalized_url = url.replace('/en/', '/').replace('/projects', '')
-                if normalized_url != url:
-                    print(f"[Detect] Normalized URL: {normalized_url}")
-
-                if progress_callback:
-                    progress_callback(f"Loading page...")
-
-                # Navigate to the page
-                print(f"[Detect] Loading: {normalized_url}")
-                try:
-                    page.goto(normalized_url, wait_until="domcontentloaded", timeout=30000)
-                except Exception as nav_err:
-                    print(f"[Detect] Navigation issue: {nav_err}")
-                    # Try original URL if normalized failed
-                    if normalized_url != url:
-                        print(f"[Detect] Trying original URL: {url}")
-                        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-                # Check for Cloudflare challenge and wait for it to complete
-                if progress_callback:
-                    progress_callback("Checking for security challenge...")
-                try:
-                    # Look for Cloudflare challenge indicators
-                    for i in range(60):  # Wait up to 60 seconds
-                        title = page.title().lower()
-
-                        if "just a moment" in title or "checking" in title:
-                            if i % 5 == 0:  # Log every 5 seconds
-                                print(f"[Detect] Waiting for Cloudflare challenge... ({i}s)")
-                                if progress_callback:
-                                    progress_callback(f"Waiting for security check... ({i}s)")
-                            page.wait_for_timeout(1000)
-                        else:
-                            print(f"[Detect] Page loaded: {title[:50]}")
-                            break
-                except Exception as cf_err:
-                    print(f"[Detect] Challenge check error: {cf_err}")
-
-                # Get page title
-                try:
-                    self._page_title = page.title()
-                except:
-                    pass
-
-                if progress_callback:
-                    progress_callback(f"Waiting for video requests...")
-
-                # Wait for network to be idle (video requests to complete)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=timeout)
-                except:
-                    pass  # Timeout is OK, we might have captured what we need
-
-                # Additional wait in case video loads lazily
-                page.wait_for_timeout(2000)
-
-                # Try clicking play button if video hasn't loaded
-                if not self._detected_videos:
-                    if progress_callback:
-                        progress_callback("Trying to trigger video load...")
-                    try:
-                        # Common play button selectors
-                        play_selectors = [
-                            'button[aria-label*="play" i]',
-                            'button[class*="play" i]',
-                            '.vjs-big-play-button',
-                            '.play-button',
-                            '[data-testid="play-button"]',
-                        ]
-                        for selector in play_selectors:
-                            try:
-                                play_btn = page.locator(selector).first
-                                if play_btn.is_visible(timeout=1000):
-                                    play_btn.click()
-                                    page.wait_for_timeout(3000)
-                                    break
-                            except:
-                                continue
-                    except:
-                        pass
-
-                # Try to find and click through all lessons/chapters to capture all videos
-                initial_count = len(self._detected_videos)
-                if progress_callback:
-                    progress_callback(f"Looking for lesson list... (found {initial_count} so far)")
-
-                try:
-                    # Skillshare-specific: find lesson title links (not SVGs or icons)
-                    lesson_selectors = [
-                        # Skillshare - target the clickable title/link, not the container
-                        '[class*="session-item"] [class*="title"]',
-                        '[class*="session-item"] a',
-                        '[class*="session-item"] button',
-                        '[class*="lesson-item"] a',
-                        '[class*="lesson-item"] [class*="title"]',
-                        # Generic patterns
-                        '[class*="chapter-item"] a',
-                        '[class*="playlist-item"] a',
-                        '.curriculum-item a',
-                    ]
-
-                    lessons_found = []
-                    used_selector = None
-                    for selector in lesson_selectors:
-                        try:
-                            items = page.locator(selector).all()
-                            # Filter to only visible items
-                            visible_items = [item for item in items if item.is_visible()]
-                            if len(visible_items) > 1:  # Found a list
-                                lessons_found = visible_items
-                                used_selector = selector
-                                print(f"[Detect] Found {len(visible_items)} visible lessons with: {selector}")
-                                break
-                        except:
-                            continue
-
-                    if lessons_found and len(lessons_found) > 1:
-                        if progress_callback:
-                            progress_callback(f"Found {len(lessons_found)} lessons, scanning...")
-
-                        for i, lesson in enumerate(lessons_found):
-                            try:
-                                # Quick visibility check
-                                if not lesson.is_visible():
-                                    print(f"[Detect] Lesson {i+1} not visible, skipping")
-                                    continue
-
-                                # Click with short timeout
-                                lesson.click(timeout=3000)
-                                print(f"[Detect] Clicked lesson {i+1}/{len(lessons_found)}")
-
-                                if progress_callback:
-                                    progress_callback(f"Lesson {i+1}/{len(lessons_found)} - {len(self._detected_videos)} videos found")
-
-                                # Brief wait for video request
-                                page.wait_for_timeout(1500)
-
-                            except Exception as lesson_err:
-                                # Don't log full error, just note it failed
-                                print(f"[Detect] Lesson {i+1} skipped")
-                                continue
-
-                        print(f"[Detect] Finished scanning. Total videos: {len(self._detected_videos)}")
-
-                except Exception as playlist_err:
-                    print(f"[Detect] Playlist scan error: {playlist_err}")
-
-                # Update page_url for all detected videos
-                for video in self._detected_videos:
-                    video.page_url = url
-                    if not video.title:
-                        video.title = self._page_title
-
+                self._scan(page, url, timeout, progress, whole_course)
+            except DetectionStopped:
+                print("[Detect] Stopped")
+            except Exception as e:
+                if "has been closed" not in str(e):
+                    raise
+                print("[Detect] The browser was closed, so using what was found so far")
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass  # Already closed
+                clear_cookie_cache()  # They may have logged in to something
 
-        # Filter to only return master playlists (with audio)
-        master_videos = [v for v in self._detected_videos if v.is_master]
+        if self._discard:
+            return []
+        progress("Checking what was found...")
+        videos = self._collector.finish()
+        progress(f"Detection complete. Found {len(videos)} video(s).")
+        return videos
 
-        if progress_callback:
-            count = len(master_videos)
-            progress_callback(f"Detection complete. Found {count} video(s).")
+    def _scan(self, page: "Page", url: str, timeout: int, progress: Callable[[str], None],
+              whole_course: bool) -> None:
+        """Open the page, start its video and step through any list of lessons."""
+        videos = self._collector.videos
 
-        return master_videos if master_videos else self._detected_videos
+        if re.search(r"://([^/]*\.)?skillshare\.com/", url):
+            # Language prefixes and project tabs can redirect away from the lessons
+            url = url.replace('/en/', '/').replace('/projects', '')
+
+        progress("Loading page...")
+        print(f"[Detect] Loading: {url}")
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        # A Cloudflare check replaces the page for a while
+        for i in range(60):
+            self._update_title(page)
+            title = (self._title[0] or "").lower()
+            if "just a moment" not in title and "checking" not in title:
+                break
+            if i % 5 == 0:
+                progress(f"Waiting for security check... ({i}s)")
+            self._wait(page, 1000)
+
+        progress("Waiting for video requests...")
+        self._wait(page, timeout, until=lambda: self._quiet(2))
+        self._update_title(page)
+
+        # On YouTube and Vimeo a list of videos is suggestions, not lessons
+        whole_course = whole_course and not parse_embed(page.url)
+        if whole_course and self._collector.count == 0:
+            listing = self._read_listing(page, progress)
+            if listing:
+                self._scan_listing(page, listing, progress)
+                return
+
+        if not videos:
+            progress("Trying to start the video...")
+            self._start_playback(page)
+
+        if whole_course:
+            page_title = self._title[0]
+            if not self._scan_lessons(page, progress):
+                self._scan_numbers(page, url, page_title, progress)
+
+    def _start_playback(self, page: "Page") -> bool:
+        """Press play, in the page or in an embedded player. True if a video started."""
+        play_selectors = [
+            'button[aria-label*="play" i]',
+            'button[class*="play" i]',
+            '.vjs-big-play-button',
+            '.play-button',
+            '[data-testid="play-button"]',
+        ]
+        before = self._collector.activity
+
+        def found():
+            return self._collector.activity > before
+
+        for frame in page.frames:
+            for selector in play_selectors:
+                try:
+                    button = frame.locator(selector).first
+                    if not button.is_visible():
+                        continue
+                    button.click(timeout=3000)
+                except Exception:
+                    continue
+                if self._wait(page, 3000, until=found):
+                    return True
+
+        # No button worked, so tell the video elements themselves to play
+        for frame in page.frames:
+            try:
+                frame.evaluate("""() => document.querySelectorAll('video').forEach(v => {
+                    v.muted = true; v.play().catch(() => {});
+                })""")
+            except Exception:
+                continue
+        return self._wait(page, 3000, until=found)
+
+    def _read_listing(self, page: "Page", progress: Callable[[str], None]) -> List[MenuEntry]:
+        """The videos on a page that only links to them, or an empty list for any other page."""
+        def is_listing(entries: List[MenuEntry]) -> bool:
+            linked = sum(1 for e in entries if e.href)
+            return linked > 1 and linked > 0.7 * len(entries) and not any(e.heading for e in entries)
+
+        found: Dict[str, MenuEntry] = {}
+        idle = 0
+        while idle < 2 and len(found) < MAX_MENU_ENTRIES:
+            entries = self._read_menu(page, allow_listing=True)
+            if not found and not is_listing(entries):
+                return []
+            # Keep what was seen earlier: long lists can drop what has scrolled away
+            new = {e.href: e for e in entries if e.href and e.href not in found}
+            found.update(new)
+            progress(f"Found a list of {len(found)} videos...")
+            try:
+                moved = load_whole_page(page)
+            except Exception as e:
+                if "has been closed" in str(e):
+                    raise
+                break
+            idle = 0 if new and moved else idle + 1
+            self._wait(page, 1500)
+        return list(found.values())[:MAX_MENU_ENTRIES]
+
+    def _scan_listing(self, page: "Page", listing: List[MenuEntry], progress: Callable[[str], None]) -> None:
+        """
+        Visit the page of each video in a list.
+
+        The list is settled first. Those pages often have lists of their own, which
+        would lead away from the one that was asked for.
+        """
+        print(f"[Detect] This page is a list of {len(listing)} videos")
+        found = 0
+        for position, entry in enumerate(listing, 1):
+            progress(f"{position} of {len(listing)}: {entry.title[:50]} ({len(self._collector.videos)} found)")
+            if self._visit(page, entry, [], Lesson(position, entry.title)) == "lesson":
+                found += 1
+            else:
+                print(f"[Detect] No video found for: {entry.title}")
+        print(f"[Detect] Visited {len(listing)} pages, {found} with a video")
+
+    def _scan_lessons(self, page: "Page", progress: Callable[[str], None]) -> int:
+        """
+        Visit every lesson in the page's menu so that each one loads its video.
+
+        The menu is read again each time, because opening a lesson often redraws
+        it and opening a group adds more. Returns how many had a video.
+        """
+        start_url = page.url
+        first_videos = list(self._collector.videos)
+        done, silent = set(), []
+        lessons = 0
+
+        while len(done) < MAX_MENU_ENTRIES:
+            menu = self._read_menu(page)
+            if not menu and lessons and page.url != start_url:
+                page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
+                self._settle(page)
+                menu = self._read_menu(page)
+            entry = next((e for e in menu if e.key not in done and (e.href or e.visible)), None)
+            if entry is None:
+                break
+            done.add(entry.key)
+
+            known = sum(1 for e in menu if not e.heading)
+            progress(f"{entry.title[:50]} ({len(self._collector.videos)} found, {known} in the menu)")
+            position = lessons + len(silent) + 1
+            result = self._visit(page, entry, menu, Lesson(position, entry.title))
+            if result == "lesson":
+                lessons += 1
+            elif result == "nothing":
+                silent.append((entry, position))
+
+        print(f"[Detect] Visited {lessons + len(silent)} menu entries, {lessons} with a video")
+
+        # The lesson that was already open doesn't load its video again when it's
+        # chosen, so work out which one it was
+        unnamed = [v for v in first_videos if not v.lesson]
+        candidates = [s for s in silent if s[0].current] or silent
+        if len(unnamed) == 1 and len(candidates) == 1:
+            entry, position = candidates[0]
+            self._collector.set_lesson(unnamed[0], Lesson(position, entry.title))
+        return lessons
+
+    def _scan_numbers(self, page: "Page", url: str, page_title: Optional[str],
+                      progress: Callable[[str], None]) -> None:
+        """Without a menu, count through addresses such as ?lesson_id=1.3 until they run out."""
+        address = numbered_lessons(url)
+        if not address:
+            return
+
+        opened = list(self._collector.videos)
+
+        def name(number: str) -> str:
+            return f"{number} {page.title() or page_title or 'Lesson'}"
+
+        def visit(*numbers) -> bool:
+            target, number = address(*numbers)
+            position = numbers[0] * 1000 + numbers[1] if len(numbers) > 1 else numbers[0]
+            if number == address.current:
+                for video in opened:
+                    if not video.lesson:
+                        self._collector.set_lesson(video, Lesson(position, f"{number} {page_title or 'Lesson'}"))
+                return True  # Already open
+            progress(f"Lesson {number} ({len(self._collector.videos)} found)")
+            before, count = self._collector.activity, self._collector.count
+            self._process_responses()
+            self._titles.clear()
+            lesson = Lesson(position, f"{number} {page_title or 'Lesson'}")
+            self._title = (page_title, lesson)
+            try:
+                page.goto(target, wait_until="domcontentloaded", timeout=30000)
+            except Exception as e:
+                if "has been closed" in str(e):
+                    raise
+                return False
+            if not self._settle(page, before):
+                self._start_playback(page)
+            for video in self._collector.videos:
+                if video.lesson == lesson and name(number) != lesson.title:
+                    self._collector.set_lesson(video, Lesson(position, name(number)))
+            # Many sites show the first lesson again for a number they don't have
+            return self._collector.count > count
+
+        def count_up(visit_one: Callable[[int], bool]) -> bool:
+            """Visit 1, 2, 3 and so on, allowing for one lesson without a video."""
+            found, misses, n = False, 0, 1
+            while misses < 2 and n < MAX_MENU_ENTRIES:
+                if visit_one(n):
+                    found, misses = True, 0
+                else:
+                    misses += 1
+                n += 1
+            return found
+
+        if address.chapters:
+            from_zero = address.current.startswith("0")
+            chapter = 0 if from_zero else 1
+            while count_up(lambda lesson: visit(chapter, lesson)):
+                chapter += 1
+            if not from_zero:
+                # Some courses have an introduction numbered 0. It's tried last because a
+                # site without one may show lesson 1, which would then get the wrong name.
+                count_up(lambda lesson: visit(0, lesson))
+        else:
+            count_up(visit)
+
+    def _read_menu(self, page: "Page", allow_listing: bool = False) -> List[MenuEntry]:
+        try:
+            return read_menu(page, allow_listing)
+        except Exception as e:
+            if "has been closed" in str(e):
+                raise
+            # The page was changing: give it a moment
+            self._wait(page, 1000)
+            try:
+                return read_menu(page, allow_listing)
+            except Exception as again:
+                print(f"[Detect] Could not read the menu: {str(again).splitlines()[0]}")
+                return []
+
+    def _settle(self, page: "Page", before: Optional[int] = None) -> bool:
+        """Wait for the page to finish loading, or for a video. True if there was one."""
+        start = time.monotonic()
+        before = self._collector.activity if before is None else before
+        self._wait(page, 10000, until=lambda: self._collector.activity > before
+                   or (time.monotonic() - start > 1.5 and self._quiet(1.5)))
+        return self._collector.activity > before
+
+    def _visit(self, page: "Page", entry: MenuEntry, menu: List[MenuEntry], lesson: Lesson) -> str:
+        """Open a menu entry. Returns "lesson", "heading" or "nothing"."""
+        def shown():
+            return {e.key for e in self._read_menu(page) if e.visible or e.href}
+
+        self._process_responses()
+        before, url, others = self._collector.activity, page.url, set(page.context.pages)
+        # Forget earlier requests, so a repeat is credited to this lesson
+        self._titles.clear()
+        self._title = (self._title[0], lesson)
+        try:
+            if entry.href:
+                page.goto(entry.href, wait_until="domcontentloaded", timeout=30000)
+            else:
+                self._click(page, entry)
+        except Exception as e:
+            if "has been closed" in str(e):
+                raise
+            print(f"[Detect] Skipped {entry.title}: {str(e).splitlines()[0]}")
+            return "nothing"
+
+        found = self._settle(page, before)
+        if not found and not entry.href and page.url == url:
+            old = {e.key for e in menu if e.visible or e.href}
+            new = shown()
+            if new != old or entry.heading:
+                if not new - old and old - new:
+                    # It was open and that closed it, so open it again
+                    again = next((e for e in self._read_menu(page) if e.key == entry.key), None)
+                    if again:
+                        self._click(page, again)
+                        self._wait(page, 600)
+                return "heading"
+        if not found:
+            found = self._start_playback(page)
+
+        for extra in set(page.context.pages) - others:
+            extra.close()  # Opened in a new tab, which has been watched too
+        return "lesson" if found else "nothing"
+
+    @staticmethod
+    def _click(page: "Page", entry: MenuEntry) -> None:
+        target = page.locator(f'[data-vdl="{entry.index}"]')
+        try:
+            target.click(timeout=2500)
+        except Exception as e:
+            if "has been closed" in str(e):
+                raise
+            target.evaluate("e => e.click()", timeout=2500)  # Something is covering it
 
 
 def detect_videos_async(
@@ -626,12 +872,13 @@ def detect_videos_async(
     headless: bool = False,
     timeout: int = 15000,
     use_dedicated_profile: bool = True,
+    whole_course: bool = True,
     on_complete: Optional[Callable[[List[DetectedVideo], Optional[str]], None]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
     on_video_found: Optional[Callable[[DetectedVideo], None]] = None,
-) -> threading.Thread:
+) -> BrowserDetector:
     """
-    Run video detection in a background thread.
+    Run video detection in a background thread. Callbacks run in that thread.
 
     Args:
         url: Page URL to scan
@@ -639,21 +886,25 @@ def detect_videos_async(
         headless: Run headless
         timeout: Detection timeout
         use_dedicated_profile: Use app's dedicated profile (default True, doesn't require closing browser)
+        whole_course: Visit every lesson in the page's menu, if it has one
         on_complete: Callback when complete (videos, error_message)
         on_progress: Callback for progress updates
+        on_video_found: Callback for each video, called again if its title changes
 
     Returns:
-        The thread object (already started)
+        The detector, whose stop() ends detection early
     """
+    detector = BrowserDetector(browser=browser, headless=headless)
+
     def run():
         try:
-            detector = BrowserDetector(browser=browser, headless=headless)
             videos = detector.detect_videos(
                 url,
                 timeout=timeout,
                 progress_callback=on_progress,
                 video_found_callback=on_video_found,
-                use_dedicated_profile=use_dedicated_profile
+                use_dedicated_profile=use_dedicated_profile,
+                whole_course=whole_course,
             )
             if on_complete:
                 on_complete(videos, None)
@@ -661,9 +912,8 @@ def detect_videos_async(
             if on_complete:
                 on_complete([], str(e))
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return thread
+    threading.Thread(target=run, daemon=True).start()
+    return detector
 
 
 # Check if Playwright is available

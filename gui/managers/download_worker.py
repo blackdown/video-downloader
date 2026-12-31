@@ -2,14 +2,14 @@
 Threaded download worker for GUI.
 """
 
-import subprocess
-import sys
 import threading
 import traceback
 from typing import Optional
 
-from core.downloader import ProgressParser, VimeoDownloader
+from core.downloader import VimeoDownloader
+from core.commands import PROGRESS_PREFIX, QUALITY_BEST, QUALITY_H264
 from core.detector import VideoSource
+from core.media import DownloadResult
 from ..models.queue_item import QueueItem, QueueStatus
 from ..models.settings import AppSettings
 from .event_processor import EventProcessor, EventType
@@ -36,7 +36,6 @@ class DownloadWorker:
 
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
-        self._process: Optional[subprocess.Popen] = None
         self._downloader: Optional[VimeoDownloader] = None  # Store for later download
 
     def start(self) -> None:
@@ -55,16 +54,23 @@ class DownloadWorker:
         """Request cancellation of the download."""
         self.log.info(f"[{self.item.id}] Cancel requested")
         self._cancel_event.set()
-        if self._process:
+        if self._downloader:
             try:
-                self._process.terminate()
-                self.log.info(f"[{self.item.id}] Process terminated")
+                self._downloader.cancel()
             except Exception as e:
                 self.log.error(f"[{self.item.id}] Error terminating process: {e}")
+
+    def set_speed_limit(self, megabits: int) -> bool:
+        """Change the limit now if possible. False if it has to wait for the next download."""
+        return self._downloader is not None and self._downloader.set_speed_limit(megabits)
 
     def is_running(self) -> bool:
         """Check if the worker is currently running."""
         return self._thread is not None and self._thread.is_alive()
+
+    def is_analyzed(self) -> bool:
+        """True if the download can start without analysing the URL again."""
+        return self._downloader is not None and self._downloader.command_builder is not None
 
     def _run(self) -> None:
         """Main worker thread function."""
@@ -88,10 +94,15 @@ class DownloadWorker:
                 profile=self.settings.browser_profile,
                 skip_cookies=skip_cookies,
                 referer_url=self.item.referer_url,
+                audio_url=self.item.audio_url,
             )
 
+            if self._cancel_event.is_set():  # Cancelled before there was a downloader to tell
+                self._handle_cancelled()
+                return
+
             self.log.debug(f"[{self.item.id}] Calling downloader.analyze()")
-            if not self._downloader.analyze():
+            if not self._downloader.analyze() and not self._cancel_event.is_set():
                 self._handle_error("Failed to analyze video URL")
                 return
 
@@ -100,6 +111,7 @@ class DownloadWorker:
                 return
 
             # Extract info from analyzer
+            self.item.page_video = self._downloader.page_video
             detector = self._downloader.detector
             if detector:
                 self.item.platform = detector.source.value
@@ -109,6 +121,8 @@ class DownloadWorker:
                 # Try to get title (for Vimeo/YouTube)
                 if detector.video_id and detector.source in (VideoSource.VIMEO, VideoSource.YOUTUBE):
                     self.item.title = f"Video {detector.video_id}"
+                elif self._downloader.title:
+                    self.item.title = self._downloader.title
 
             self.events.push(EventType.ANALYSIS_COMPLETE, self.item.id, {
                 "platform": self.item.platform,
@@ -140,58 +154,55 @@ class DownloadWorker:
         self.log.info(f"[{self.item.id}] Phase 2: Starting download")
         self.events.push(EventType.STATUS_CHANGE, self.item.id, QueueStatus.DOWNLOADING)
 
-        success = self._execute_download(self._downloader)
+        result = self._execute_download(self._downloader)
 
-        if self._cancel_event.is_set():
+        if result.cancelled or self._cancel_event.is_set():
             self._handle_cancelled()
             return
 
-        if success:
-            self.log.info(f"[{self.item.id}] Download completed successfully")
-            self.events.push(EventType.DOWNLOAD_COMPLETE, self.item.id)
+        if result.ok:
+            self.log.info(f"[{self.item.id}] Download completed and checked: {result.path}")
+            for warning in result.warnings:
+                self.log.warning(f"[{self.item.id}] {warning}")
+            self.events.push(EventType.DOWNLOAD_COMPLETE, self.item.id, {
+                "path": result.path,
+                "warning": "; ".join(result.warnings) or None,
+                "has_audio": result.has_audio,
+            })
         else:
-            self._handle_error("Download failed (yt-dlp returned non-zero exit code)")
+            self._handle_error(result.error or "Download failed")
 
     def start_download(self) -> None:
         """Start just the download phase for an already-analyzed item."""
-        if self._thread and self._thread.is_alive():
-            self.log.warning(f"[{self.item.id}] Worker already running")
-            return
+        if self._thread:
+            # The last thing the previous phase does is report that it's done,
+            # so its thread may still be finishing
+            self._thread.join(timeout=5)
 
-        if not self._downloader:
-            self.log.error(f"[{self.item.id}] Cannot start download - not analyzed yet")
+        if not self.is_analyzed() or self.is_running():
+            self._handle_error("The download could not be started")
             return
 
         self.log.info(f"[{self.item.id}] Starting download for analyzed item")
         self._cancel_event.clear()
-        self._thread = threading.Thread(target=self._run_download, daemon=True)
+        self._downloader.reset_cancel()
+        self._thread = threading.Thread(target=self._run_download_thread, daemon=True)
         self._thread.start()
 
-    def _execute_download(self, downloader: VimeoDownloader) -> bool:
+    def _run_download_thread(self) -> None:
+        """Thread entry point for start_download()."""
+        try:
+            self._run_download()
+        except Exception as e:
+            self.log.debug(f"[{self.item.id}] Traceback:\n{traceback.format_exc()}")
+            self._handle_error(f"{type(e).__name__}: {e}")
+
+    def _execute_download(self, downloader: VimeoDownloader) -> DownloadResult:
         """Execute the actual download with progress tracking."""
         if not downloader.command_builder:
-            self.log.error(f"[{self.item.id}] No command builder available")
-            return False
+            return DownloadResult(False, error="The video has not been analysed")
 
-        # Build command with custom format string if quality cap is enabled
-        cmd = downloader.command_builder.build_ytdlp_command(
-            output_path=self.settings.output_folder,
-            use_aria2=self.settings.use_aria2,
-            fast=self.settings.fast_mode,
-            filename=self.item.custom_filename,
-        )
-
-        # If quality cap is enabled, modify the format string in the command
-        if self.settings.quality_cap_1080p:
-            cmd = self._apply_quality_cap(cmd)
-
-        # Log the command
-        cmd_str = " ".join(f'"{arg}"' if " " in arg else arg for arg in cmd)
-        self.log.info(f"[{self.item.id}] Executing command: {cmd_str[:200]}...")
-        self.log.debug(f"[{self.item.id}] Full command: {cmd_str}")
-
-        # Create progress callback
-        def progress_callback(percent: float, speed: str, eta: str, status: str) -> None:
+        def on_progress(percent: float, speed: str, eta: str, status: str) -> None:
             if not self._cancel_event.is_set():
                 self.events.push(EventType.PROGRESS_UPDATE, self.item.id, {
                     "percent": percent,
@@ -200,85 +211,25 @@ class DownloadWorker:
                     "status": status,
                 })
 
-        parser = ProgressParser(progress_callback=progress_callback)
+        def on_line(line: str) -> None:
+            if line.startswith("ERROR:"):
+                self.log.error(f"[{self.item.id}] yt-dlp: {line}")
+            elif line.startswith("WARNING:"):
+                self.log.warning(f"[{self.item.id}] yt-dlp: {line}")
+            elif not line.startswith(PROGRESS_PREFIX):
+                self.log.debug(f"[{self.item.id}] yt-dlp: {line}")
 
-        try:
-            # CREATE_NO_WINDOW prevents a blank console window appearing in the GUI build
-            import sys as _sys
-            _flags = subprocess.CREATE_NO_WINDOW if _sys.platform == "win32" else 0
-
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=_flags,
-            )
-            self.log.debug(f"[{self.item.id}] Process started with PID: {self._process.pid}")
-
-            output_lines = []
-            first_download_line_logged = False
-            for line in self._process.stdout:
-                line = line.rstrip()
-                if line:
-                    output_lines.append(line)
-                    # Log errors and warnings from yt-dlp
-                    if "error" in line.lower() or "ERROR" in line:
-                        self.log.error(f"[{self.item.id}] yt-dlp: {line}")
-                    elif "warning" in line.lower() or "WARNING" in line:
-                        self.log.warning(f"[{self.item.id}] yt-dlp: {line}")
-                    elif "[download]" in line and not first_download_line_logged:
-                        # Log the first download progress line so we can verify the format
-                        self.log.debug(f"[{self.item.id}] yt-dlp first download line: {repr(line)}")
-                        first_download_line_logged = True
-
-                if self._cancel_event.is_set():
-                    self._process.terminate()
-                    self.log.info(f"[{self.item.id}] Download cancelled by user")
-                    return False
-                parser.parse_line(line)
-
-            self._process.wait()
-            exit_code = self._process.returncode
-            self.log.info(f"[{self.item.id}] Process exited with code: {exit_code}")
-
-            if exit_code != 0:
-                # Log last few lines of output for debugging
-                self.log.error(f"[{self.item.id}] Download failed. Last 10 lines of output:")
-                for line in output_lines[-10:]:
-                    self.log.error(f"[{self.item.id}]   {line}")
-
-            return exit_code == 0
-
-        except FileNotFoundError as e:
-            self.log.error(f"[{self.item.id}] Command not found: {e}")
-            self._handle_error(f"Command not found: {e}")
-            return False
-        except Exception as e:
-            self.log.error(f"[{self.item.id}] Process error: {type(e).__name__}: {e}")
-            self.log.debug(f"[{self.item.id}] Traceback:\n{traceback.format_exc()}")
-            self._handle_error(f"Process error: {e}")
-            return False
-        finally:
-            self._process = None
-
-    def _apply_quality_cap(self, cmd: list) -> list:
-        """Apply 1080p quality cap to the command."""
-        result = []
-        i = 0
-        while i < len(cmd):
-            if cmd[i] == "-f" and i + 1 < len(cmd):
-                result.append(cmd[i])
-                # Replace the format string with capped version
-                result.append(self.settings.get_format_string())
-                i += 2
-            else:
-                result.append(cmd[i])
-                i += 1
-        return result
+        return downloader.execute(
+            output_path=self.settings.output_folder,
+            filename=self.item.custom_filename,
+            use_aria2=self.settings.use_aria2,
+            fast=self.settings.fast_mode,
+            quality=QUALITY_H264 if self.settings.prefer_h264 else QUALITY_BEST,
+            speed_limit=self.settings.speed_limit or None,
+            max_height=1080 if self.settings.quality_cap_1080p else None,
+            on_progress=on_progress,
+            on_line=on_line,
+        )
 
     def _handle_error(self, message: str) -> None:
         """Handle download error."""

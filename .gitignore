@@ -15,12 +15,15 @@ __pycache__/
 build/
 dist/
 *.spec
+!video_dl_gui.spec
+build_tools/
 bundle/
 *.zip
 nul
 settings.json
 video_dl_gui.log
 *.log
+.venv/
 /venv
 /venv_arm
 .DS_Store

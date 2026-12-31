@@ -2,13 +2,16 @@
 Queue state management for the GUI.
 """
 
-from typing import Dict, List, Optional, Callable
+import json
+from typing import Callable, Dict, List, Optional, Set, Tuple
 from pathlib import Path
 
 from ..models.queue_item import QueueItem, QueueStatus
 from ..models.settings import AppSettings
 from .download_worker import DownloadWorker
 from .event_processor import EventProcessor, EventType, GUIEvent
+
+QUEUE_FILE_TYPE = "video-downloader-queue"
 
 
 class QueueManager:
@@ -26,6 +29,12 @@ class QueueManager:
 
         self._is_running = True  # Auto-start downloads when items are added
         self._max_concurrent = 1  # Download one at a time for now
+        self._max_analyzing = 3  # Each analysis can run its own yt-dlp
+
+        # Items holding a slot. Kept here rather than worked out from their
+        # status, which only changes once the worker's events are processed.
+        self._downloading: Set[str] = set()
+        self._analyzing: Set[str] = set()
 
         # Register event handlers
         self.events.register_handler(EventType.STATUS_CHANGE, self._on_status_change)
@@ -41,7 +50,8 @@ class QueueManager:
         """Set callback to be called when an item is updated."""
         self._on_item_updated = callback
 
-    def add_url(self, url: str, filename: Optional[str] = None, referer: Optional[str] = None) -> QueueItem:
+    def add_url(self, url: str, filename: Optional[str] = None, referer: Optional[str] = None,
+                audio_url: Optional[str] = None) -> QueueItem:
         """Add a URL to the queue and start analyzing it."""
         url = url.strip()
         if not url:
@@ -56,12 +66,12 @@ class QueueManager:
                     filename = filename[:-len(ext)]
             filename = filename if filename else None
 
-        item = QueueItem(url=url, custom_filename=filename, referer_url=referer or None)
+        item = QueueItem(url=url, custom_filename=filename, referer_url=referer or None,
+                         audio_url=audio_url or None)
         self._items[item.id] = item
         self._order.append(item.id)
 
-        # Auto-start analysis
-        self._start_analysis(item)
+        self._start_next_analyses()
 
         return item
 
@@ -85,6 +95,51 @@ class QueueManager:
 
         return self.add_urls(urls)
 
+    def export_queue(self, path: str) -> Tuple[int, int]:
+        """
+        Save the queue so it can be loaded again later or on another computer.
+
+        Finished videos are left out, unless there is nothing else to save.
+        Returns how many were saved and how many were left out.
+        """
+        everything = self.get_all_items()
+        items = [i for i in everything if i.status != QueueStatus.COMPLETED] or everything
+        videos = []
+        for item in items:
+            video = {"url": item.url, "filename": item.custom_filename, "source_page": item.referer_url,
+                     "audio_url": item.audio_url}
+            videos.append({key: value for key, value in video.items() if value})
+        Path(path).write_text(json.dumps({"type": QUEUE_FILE_TYPE, "version": 1, "videos": videos},
+                                         indent=2, ensure_ascii=False), encoding="utf-8")
+        return len(items), len(everything) - len(items)
+
+    def import_queue(self, path: str) -> Tuple[List[QueueItem], int]:
+        """
+        Add the videos from an exported queue.
+
+        Returns the new items and how many were already in the queue. Raises
+        ValueError, without adding anything, if it isn't an exported queue.
+        """
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        except ValueError:
+            data = None
+        videos = data.get("videos") if isinstance(data, dict) and data.get("type") == QUEUE_FILE_TYPE else None
+        fields = ("url", "filename", "source_page", "audio_url")
+        if not isinstance(videos, list) or not all(
+                isinstance(v, dict) and str(v.get("url", "")).strip()
+                and all(isinstance(v.get(f), (str, type(None))) for f in fields) for v in videos):
+            raise ValueError("This isn't a queue exported from Video Downloader")
+
+        present = {(i.url, i.audio_url) for i in self._items.values()}
+        items = []
+        for video in videos:
+            url, filename, page, audio = (video.get(f) for f in fields)
+            if (url.strip(), audio or None) not in present:
+                items.append(self.add_url(url, filename, page, audio))
+                present.add((items[-1].url, items[-1].audio_url))
+        return items, len(videos) - len(items)
+
     def remove_item(self, item_id: str) -> None:
         """Remove an item from the queue."""
         if item_id in self._workers:
@@ -96,6 +151,10 @@ class QueueManager:
 
         if item_id in self._order:
             self._order.remove(item_id)
+
+        # Its events will be ignored from now on, so free its slot here
+        self._release(item_id)
+        self._start_next()
 
     def get_item(self, item_id: str) -> Optional[QueueItem]:
         """Get an item by ID."""
@@ -109,24 +168,35 @@ class QueueManager:
         """Start downloading READY and CANCELLED items in the queue."""
         self._is_running = True
 
-        # Reset CANCELLED items to READY so they can be restarted
+        # Put cancelled items back in the queue
         for item in self._items.values():
             if item.status == QueueStatus.CANCELLED:
-                item.status = QueueStatus.READY
+                worker = self._workers.get(item.id)
+                analyzed = worker is not None and worker.is_analyzed()
+                item.status = QueueStatus.READY if analyzed else QueueStatus.PENDING
                 item.progress = 0.0
                 self._notify_item_updated(item)
 
-        self._start_next_downloads()
+        self._start_next()
 
     def pause(self) -> None:
         """Pause queue processing (finish current downloads but don't start new ones)."""
         self._is_running = False
 
+    def apply_speed_limit(self) -> bool:
+        """Use the new limit straight away. False if a running download can't change."""
+        return all([self._workers[item_id].set_speed_limit(self.settings.speed_limit)
+                    for item_id in self._downloading if item_id in self._workers])
+
     def cancel_all(self) -> None:
-        """Cancel all active downloads."""
-        for worker in self._workers.values():
-            worker.cancel()
+        """Cancel everything being downloaded, analysed or waiting to be analysed."""
         self._is_running = False
+        for item_id in self._downloading | self._analyzing:
+            self._workers[item_id].cancel()
+        for item in self._items.values():
+            if item.status == QueueStatus.PENDING and item.id not in self._analyzing:
+                item.status = QueueStatus.CANCELLED
+                self._notify_item_updated(item)
 
     def clear_completed(self) -> None:
         """Remove completed and error items from the queue."""
@@ -150,53 +220,55 @@ class QueueManager:
             "error": statuses.count(QueueStatus.ERROR),
         }
 
-    def _start_analysis(self, item: QueueItem) -> None:
-        """Start analyzing a URL (without downloading)."""
-        worker = DownloadWorker(item, self.settings, self.events, analyze_only=True)
-        self._workers[item.id] = worker
-        worker.start()
+    def _release(self, item_id: str) -> None:
+        """Free any slot this item holds."""
+        self._downloading.discard(item_id)
+        self._analyzing.discard(item_id)
+
+    def _start_next(self) -> None:
+        """Fill any free slots."""
+        self._start_next_analyses()
+        self._start_next_downloads()
+
+    def _start_next_analyses(self) -> None:
+        """Start analysing waiting URLs (without downloading) if there is room."""
+        for item in self.get_all_items():
+            if len(self._analyzing) >= self._max_analyzing:
+                break
+            if item.status == QueueStatus.PENDING and item.id not in self._analyzing:
+                self._analyzing.add(item.id)
+                worker = DownloadWorker(item, self.settings, self.events, analyze_only=True)
+                self._workers[item.id] = worker
+                worker.start()
 
     def _start_next_downloads(self) -> None:
-        """Start the next READY downloads if capacity allows."""
+        """Start the next READY downloads if there is room."""
         if not self._is_running:
             return
-
-        # Count active downloads (not analyzers)
-        active_count = sum(
-            1 for item_id, w in self._workers.items()
-            if w.is_running() and self._items.get(item_id, QueueItem("")).status == QueueStatus.DOWNLOADING
-        )
-        available_slots = self._max_concurrent - active_count
-
-        if available_slots <= 0:
-            return
-
-        # Find READY items to download
-        for item_id in self._order:
-            if available_slots <= 0:
+        for item in self.get_all_items():
+            if len(self._downloading) >= self._max_concurrent:
                 break
-
-            item = self._items.get(item_id)
-            if item and item.status == QueueStatus.READY:
-                self._start_download(item)
-                available_slots -= 1
-
-    def _start_download(self, item: QueueItem) -> None:
-        """Start downloading a READY item."""
-        worker = self._workers.get(item.id)
-        if worker and worker._downloader:
-            # Use existing worker with cached downloader
-            worker.start_download()
-        else:
-            # Create new worker (full analyze + download)
-            worker = DownloadWorker(item, self.settings, self.events, analyze_only=False)
-            self._workers[item.id] = worker
-            worker.start()
+            if item.status == QueueStatus.READY:
+                self._downloading.add(item.id)
+                item.status = QueueStatus.DOWNLOADING
+                self._workers[item.id].start_download()
 
     def _notify_item_updated(self, item: QueueItem) -> None:
         """Notify UI of item update."""
         if self._on_item_updated:
             self._on_item_updated(item)
+
+    def _is_repeat(self, item: QueueItem) -> bool:
+        """
+        Whether a different page has already given this video.
+
+        Some course sites send the same page for every lesson and only change the
+        video once it's running in a browser.
+        """
+        return item.page_video is not None and any(
+            other.page_video == item.page_video and other.url != item.url
+            and other.status in (QueueStatus.READY, QueueStatus.DOWNLOADING, QueueStatus.COMPLETED)
+            for other in self._items.values() if other is not item)
 
     # Event handlers
     def _on_status_change(self, event: GUIEvent) -> None:
@@ -204,15 +276,16 @@ class QueueManager:
         item = self._items.get(event.item_id)
         if item:
             item.status = event.data
+            if item.status == QueueStatus.READY and self._is_repeat(item):
+                item.status = QueueStatus.ERROR
+                item.error_message = ("This page gave the same video as another address in the queue. "
+                                      "Use Detect Videos for this site")
             self._notify_item_updated(item)
 
-            # If completed/error/cancelled, try to start next download
-            if event.data in (QueueStatus.COMPLETED, QueueStatus.ERROR, QueueStatus.CANCELLED):
-                self._start_next_downloads()
-
-            # If READY and queue is running, auto-start download
-            if event.data == QueueStatus.READY and self._is_running:
-                self._start_next_downloads()
+            # Finished with this phase, so something else can start
+            if event.data in (QueueStatus.READY, QueueStatus.CANCELLED):  # READY includes repeats
+                self._release(item.id)
+                self._start_next()
 
     def _on_progress_update(self, event: GUIEvent) -> None:
         """Handle progress update event."""
@@ -239,8 +312,13 @@ class QueueManager:
         if item:
             item.status = QueueStatus.COMPLETED
             item.progress = 100.0
+            if isinstance(event.data, dict):
+                item.output_path = event.data.get("path")
+                item.warning = event.data.get("warning")
+                item.is_video_only = event.data.get("has_audio") is False
             self._notify_item_updated(item)
-            self._start_next_downloads()
+            self._release(item.id)
+            self._start_next()
 
     def _on_download_error(self, event: GUIEvent) -> None:
         """Handle download error event."""
@@ -249,4 +327,5 @@ class QueueManager:
             item.status = QueueStatus.ERROR
             item.error_message = str(event.data) if event.data else "Unknown error"
             self._notify_item_updated(item)
-            self._start_next_downloads()
+            self._release(item.id)
+            self._start_next()

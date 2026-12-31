@@ -2,54 +2,76 @@
 Download orchestration and execution.
 """
 
+import json
+import os
+import re
+import shutil
 import subprocess
 import sys
-import re
-from typing import Optional
-from urllib.parse import urlparse
+import uuid
+from pathlib import Path
+from contextlib import nullcontext
+from typing import Callable, List, Optional
 from rich.console import Console
-from rich.progress import Progress, BarColumn, TextColumn, TimeRemainingColumn, DownloadColumn, TransferSpeedColumn, TaskProgressColumn
-from rich.live import Live
-from rich.panel import Panel
-from rich.text import Text
+from rich.progress import Progress, BarColumn, TextColumn, TaskProgressColumn
 from .detector import VimeoDetector, VimeoType, VideoSource, WebpageScraper
-from .auth import CookieManager
-from .commands import CommandBuilder
+from .auth import CookieAccess, CookieManager
+from .commands import (
+    CommandBuilder, PROGRESS_PREFIX, QUALITY_BEST, RESULT_PREFIX, safe_filename,
+)
+from .media import (
+    DownloadResult, missing_tools, mux_streams, probe_media, remux_to_mp4_if_safe,
+    verify_download, unique_path,
+)
+from .playlist import fetch_playlist, find_master, is_master
+from .throttle import SpeedLimiter, can_throttle
+from .stream_detect import stream_key
+from .runtime import (
+    child_env, get_ytdlp_command, is_network_path, kill_tree, local_temp_folder, new_group_flags, no_window_flags,
+)
 
 
-console = Console()
+# Errors that logging in might fix
+LOGIN_ERROR = re.compile(r"\b(401|403|log ?in|logged|sign in|cookies|private|members?|subscri)", re.IGNORECASE)
+
+
+class _NullConsole:
+    """Stands in for rich's Console in windowed apps, where there is no terminal."""
+
+    def print(self, *args, **kwargs):
+        pass
+
+
+# Packaged GUI builds have no stdout, and rich loads modules with names that
+# PyInstaller struggles to bundle as soon as it prints something
+console = Console() if sys.stdout is not None else _NullConsole()
+
+
+def format_speed(bytes_per_second: float) -> str:
+    """Speed in Mbit/s, the unit broadband is sold and measured in."""
+    megabits = bytes_per_second * 8 / 1_000_000
+    return f"{megabits:.0f} Mbit/s" if megabits >= 10 else f"{megabits:.1f} Mbit/s"
 
 
 class ProgressParser:
-    """Parse yt-dlp progress output and update rich progress bar."""
+    """Parse yt-dlp output: progress, the finished file and any errors."""
 
-    # Pattern for yt-dlp progress lines like:
-    # [download]  45.2% of 100.00MiB at 5.00MiB/s ETA 00:10
-    # Requires numeric speed and ETA; Unknown values fall through to SIMPLE_PROGRESS_PATTERN
+    # yt-dlp's own progress lines, used when it isn't given our template (aria2c, --no-progress):
+    # [download]  45.2% of ~ 100.00MiB at    5.00MiB/s ETA 00:10 (frag 9/20)
     PROGRESS_PATTERN = re.compile(
-        r'\[download\]\s+(\d+\.?\d*)%\s+of\s+~?([\d.]+\s*\w+)\s+at\s+([\d.]+\s*\w+/s)\s+ETA\s+(\d[\d:]+)'
-    )
-    # Simpler pattern that just captures percentage (fallback for varied formats)
-    SIMPLE_PROGRESS_PATTERN = re.compile(
         r'\[download\]\s+(\d+\.?\d*)%'
+        r'(?:\s+of\s+~?\s*[\d.]+\s*\w+)?'
+        r'(?:\s+at\s+([\d.]+\s*\w+/s))?'
+        r'(?:\s+ETA\s+(\d[\d:]+))?'
     )
-    # Pattern for fragment progress like:
-    # [download] Downloading fragment 5 of 100
-    FRAGMENT_PATTERN = re.compile(
-        r'\[download\]\s+Downloading\s+(?:item|video|fragment)\s+(\d+)\s+of\s+(\d+)'
-    )
-    # Pattern for completed download
-    COMPLETE_PATTERN = re.compile(
-        r'\[download\]\s+100%\s+of'
-    )
-    # Pattern for destination file
-    DESTINATION_PATTERN = re.compile(
-        r'\[download\]\s+Destination:\s+(.+)'
-    )
-    # Pattern for merging
-    MERGE_PATTERN = re.compile(
-        r'\[Merger\]|Merging formats'
-    )
+    DESTINATION_PATTERN = re.compile(r'\[download\]\s+Destination:\s+(.+)')
+    # [info] ID: Downloading 1 format(s): 1080+audio
+    FORMATS_PATTERN = re.compile(r'\[info\].*Downloading \d+ format\(s\): (\S+)')
+    MERGE_PATTERN = re.compile(r'\[Merger\]|Merging formats')
+
+    # Share of the bar given to the first stream when audio follows separately.
+    # Video is nearly always the first and by far the larger of the two.
+    FIRST_STREAM_SHARE = 90.0
 
     def __init__(self, progress_callback=None):
         """
@@ -58,15 +80,23 @@ class ProgressParser:
         Args:
             progress_callback: Optional callable(percent, speed, eta, status) for GUI updates
         """
-        self.total_size = 0
-        self.downloaded = 0
         self.speed = ""
         self.eta = ""
         self.percent = 0.0
-        self.destination = ""
         self.status = "Starting..."
-        self.is_complete = False
+        self.errors: List[str] = []
+        self.file_info: Optional[dict] = None  # Filled in once the file is in place
+        self._error_continues = False
+        self._stream_count = 1
+        self._stream_index = -1
         self._progress_callback = progress_callback
+
+    @property
+    def error(self) -> Optional[str]:
+        """The first error (the cause) and the last (what it stopped), if any."""
+        # yt-dlp can tag its own cleanup failures onto the end
+        errors = [e for e in self.errors if e != "write to closed file"]
+        return ". ".join(dict.fromkeys((errors[0], errors[-1]))) if errors else None
 
     def parse_line(self, line: str) -> bool:
         """Parse a line of yt-dlp output. Returns True if progress was updated."""
@@ -74,56 +104,24 @@ class ProgressParser:
         if not line:
             return False
 
-        updated = False
+        if line.startswith(PROGRESS_PREFIX):
+            updated = self._parse_template(line[len(PROGRESS_PREFIX):])
+        elif line.startswith(RESULT_PREFIX):
+            try:
+                self.file_info = json.loads(line[len(RESULT_PREFIX):])
+            except ValueError:
+                pass
+            return False
+        elif line.startswith("ERROR:") or self._error_continues:
+            # yt-dlp can put a carriage return after "ERROR:", which splits the line
+            message = line[len("ERROR:"):].strip() if line.startswith("ERROR:") else line
+            self._error_continues = not message
+            if message:
+                self.errors.append(message.replace("[download] ", ""))
+            return False
+        else:
+            updated = self._parse_native(line)
 
-        # Check for destination
-        dest_match = self.DESTINATION_PATTERN.search(line)
-        if dest_match:
-            self.destination = dest_match.group(1)
-            self.status = f"Downloading: {self.destination.split('/')[-1]}"
-            updated = True
-
-        # Check for standard progress (full format with size/speed/eta)
-        if not updated:
-            match = self.PROGRESS_PATTERN.search(line)
-            if match:
-                self.percent = float(match.group(1))
-                self.speed = match.group(3).strip()   # e.g. "5.00MiB/s"
-                self.eta = match.group(4).strip()     # e.g. "00:30"
-                self.status = "Downloading"
-                updated = True
-
-        # Check for fragment progress (common with YouTube DASH)
-        if not updated:
-            frag_match = self.FRAGMENT_PATTERN.search(line)
-            if frag_match:
-                current = int(frag_match.group(1))
-                total = int(frag_match.group(2))
-                self.percent = (current / total) * 100
-                self.status = f"Fragment {current}/{total}"
-                updated = True
-
-        # Fallback: simple percentage pattern
-        if not updated:
-            simple_match = self.SIMPLE_PROGRESS_PATTERN.search(line)
-            if simple_match:
-                self.percent = float(simple_match.group(1))
-                self.status = "Downloading"
-                updated = True
-
-        # Check for completion
-        if not updated and self.COMPLETE_PATTERN.search(line):
-            self.percent = 100.0
-            self.is_complete = True
-            self.status = "Download complete"
-            updated = True
-
-        # Check for merging
-        if not updated and self.MERGE_PATTERN.search(line):
-            self.status = "Merging audio and video..."
-            updated = True
-
-        # Invoke callback if we have one and something changed
         if updated and self._progress_callback:
             try:
                 self._progress_callback(self.percent, self.speed, self.eta, self.status)
@@ -132,16 +130,86 @@ class ProgressParser:
 
         return updated
 
-    def _to_bytes(self, value: float, unit: str) -> int:
-        """Convert size value to bytes."""
-        unit = unit.upper()
-        multipliers = {
-            'B': 1,
-            'KIB': 1024, 'KB': 1000,
-            'MIB': 1024**2, 'MB': 1000**2,
-            'GIB': 1024**3, 'GB': 1000**3,
-        }
-        return int(value * multipliers.get(unit, 1))
+    def _parse_template(self, text: str) -> bool:
+        """Parse a line produced by PROGRESS_TEMPLATE."""
+        fields = text.split("|", 7)
+        if len(fields) != 8:
+            return False
+
+        def number(value: str) -> float:
+            try:
+                return float(value)
+            except ValueError:
+                return 0.0  # "NA" when yt-dlp doesn't know
+
+        done, total, estimate, fragment, fragments = (number(f) for f in fields[:5])
+        speed, eta = number(fields[5]), fields[6].strip()
+
+        if total:
+            percent = done / total * 100
+        elif fragments:
+            percent = fragment / fragments * 100
+        elif estimate:
+            percent = done / estimate * 100
+        else:
+            percent = 0.0
+
+        self.speed = format_speed(speed) if speed else ""
+        self.eta = eta if eta[:1].isdigit() else ""
+        self._set_percent(percent)
+        return True
+
+    def _parse_native(self, line: str) -> bool:
+        """Parse yt-dlp's normal output."""
+        formats = self.FORMATS_PATTERN.search(line)
+        if formats:
+            self._stream_count = formats.group(1).count("+") + 1
+            return False
+
+        if self.DESTINATION_PATTERN.search(line):
+            self._stream_index += 1
+            self.status = "Downloading"
+            return False
+
+        match = self.PROGRESS_PATTERN.search(line)
+        if match:
+            self.speed = match.group(2) or ""
+            self.eta = match.group(3) or ""
+            self._set_percent(float(match.group(1)))
+            return True
+
+        if self.MERGE_PATTERN.search(line):
+            self.percent, self.speed, self.eta = 100.0, "", ""
+            self.status = "Merging audio and video..."
+            return True
+
+        return False
+
+    def _set_percent(self, percent: float) -> None:
+        """Turn one stream's percentage into progress for the whole download."""
+        percent = min(max(percent, 0.0), 100.0)
+        self.status = "Downloading"
+        if self._stream_count > 1:
+            index = min(max(self._stream_index, 0), self._stream_count - 1)
+            if index == 0:
+                percent *= self.FIRST_STREAM_SHARE / 100
+            else:
+                self.status = "Downloading audio"
+                share = (100 - self.FIRST_STREAM_SHARE) / (self._stream_count - 1)
+                percent = self.FIRST_STREAM_SHARE + share * (index - 1 + percent / 100)
+        # Size estimates wobble, so never let the bar run backwards
+        self.percent = max(self.percent, percent)
+
+
+def _video_identity(info: dict) -> Optional[str]:
+    """Something that is the same whenever yt-dlp finds the same video, or None."""
+    extractor = info.get("extractor_key") or info.get("ie_key") or "Generic"
+    if extractor not in ("Generic", "HTML5MediaEmbed") and info.get("id"):
+        return f"{extractor}:{info['id']}"
+    # Elsewhere the id comes from the page's address, so go by the file itself
+    formats = info.get("formats") or [info]
+    url = formats[0].get("manifest_url") or formats[0].get("url")
+    return stream_key(url) if url else None
 
 
 class VimeoDownloader:
@@ -149,61 +217,57 @@ class VimeoDownloader:
     
     def __init__(self, url: str, password: Optional[str] = None,
                  browser: str = "chrome", profile: Optional[str] = None,
-                 skip_cookies: bool = False, referer_url: Optional[str] = None):
+                 skip_cookies: bool = False, referer_url: Optional[str] = None,
+                 audio_url: Optional[str] = None):
         self.url = url
         self.password = password
         self.browser = browser
         self.profile = profile
         self.skip_cookies = skip_cookies
-        self.referer_url = referer_url
+        self.referer_url = " ".join(referer_url.split()) if referer_url else None
+        self.audio_url = audio_url  # Separate audio stream to mux with the video
+        self.title: Optional[str] = None
+        self.page_video: Optional[str] = None  # Identifies the video found on a page
+        self.notes: List[str] = []  # Things the user should know about the result
 
         self.detector = None
-        self.cookie_manager = None
+        self.cookie_manager = CookieManager(browser, profile)
+        self.cookie_access: Optional[CookieAccess] = None  # The login in use, if any
         self.command_builder = None
-        
+        self._process: Optional[subprocess.Popen] = None
+        self._cancelled = False
+        self._limiter: Optional[SpeedLimiter] = None
+
     def analyze(self) -> bool:
         """Analyse the video and prepare for download."""
 
         console.print(f"[cyan]Analysing video:[/cyan] {self.url}")
 
-        # Extract cookies (unless skipped)
-        self.cookie_manager = CookieManager(self.browser, self.profile)
-        if self.skip_cookies:
-            cookies = {}
-            console.print("[dim]Skipping cookie extraction[/dim]")
-        else:
-            cookies = self.cookie_manager.extract_cookies()
-
-        # Detect video type
-        self.detector = VimeoDetector(self.url, cookies)
+        self.detector = VimeoDetector(self.url)
         video_id, video_hash = self.detector.parse_url()
 
-        # If URL doesn't match known patterns, try scraping the webpage
+        if self.skip_cookies:
+            console.print("[dim]Skipping cookie extraction[/dim]")
+        else:
+            self.cookie_access = self.cookie_manager.for_url(self.url)
+            if self.cookie_access:
+                console.print(f"[dim]Using cookies from: {self.cookie_access.label}[/dim]")
+                self.detector.cookies = self.cookie_access.jar
+
+        # If URL doesn't match known patterns, look for a video on the page
         if not video_id:
             console.print("[dim]URL not recognized, scanning webpage for embedded videos...[/dim]")
 
-            # Extract cookies for the target domain (not just vimeo.com)
-            if not self.skip_cookies:
-                domain = urlparse(self.url).netloc
-                console.print(f"[dim]Extracting cookies for {domain}...[/dim]")
-                cookies = self.cookie_manager.extract_cookies(domain) or {}
-
-            scraper = WebpageScraper(self.url, cookies, browser=self.browser)
-            found_urls = scraper.fetch_and_scan()
-
-            if found_urls:
-                best_url, source = found_urls[0]
-                console.print(f"[green]✓ Found embedded video:[/green] {source.value}")
-                console.print(f"[dim]  {best_url[:80]}{'...' if len(best_url) > 80 else ''}[/dim]")
-
-                # Show other found URLs if any
-                if len(found_urls) > 1:
-                    console.print(f"[dim]  (and {len(found_urls) - 1} more video URL(s) found)[/dim]")
-
-                # Re-detect with the found URL
-                self.url = best_url
-                self.detector = VimeoDetector(best_url, cookies)
-                video_id, video_hash = self.detector.parse_url()
+            # yt-dlp supports far more sites than we have patterns for, so ask it first
+            if self._probe_webpage():
+                # Keep the page URL: it is what lets yt-dlp fetch audio, video and headers together
+                self.detector.source = VideoSource.WEBPAGE
+                self.detector.is_master_playlist = True
+                self.detector.video_id = video_id = "webpage"
+            else:
+                if self._cancelled:
+                    return False
+                video_id, video_hash = self._scrape_webpage()
 
         if not video_id:
             console.print("[red]✗ Could not find video URL - not a recognized video platform or webpage with embedded video[/red]")
@@ -212,7 +276,9 @@ class VimeoDownloader:
         source = self.detector.source
 
         # Display detection results based on source
-        if source == VideoSource.YOUTUBE:
+        if source == VideoSource.WEBPAGE:
+            console.print(f"[green]✓ Video found on page:[/green] {self.title or self.url}")
+        elif source == VideoSource.YOUTUBE:
             console.print(f"[green]✓ YouTube video detected[/green] (ID: {video_id})")
         elif source == VideoSource.SKILLSHARE:
             console.print(f"[green]✓ Skillshare/Cloudflare stream detected[/green] (ID: {video_id}...)")
@@ -220,163 +286,407 @@ class VimeoDownloader:
             console.print(f"[green]✓ GetCourse stream detected[/green] (ID: {video_id}...)")
         elif source == VideoSource.KINESCOPE:
             console.print(f"[green]✓ Kinescope stream detected[/green] (ID: {video_id[:8]}...)")
-            # Check if this is a video-only stream
-            if self.detector.is_video_only_stream():
-                console.print("[bold yellow]⚠ WARNING: This is a video-only stream URL (type=video)![/bold yellow]")
-                console.print("[yellow]  Audio will be missing. You need the master playlist URL instead.[/yellow]")
-                console.print("[yellow]  Look for a URL without 'type=video' or with 'type=audio' for the audio track.[/yellow]")
-                console.print("")
         elif source == VideoSource.DIRECT_STREAM:
             console.print("[green]✓ Direct m3u8 stream URL detected[/green]")
-            # Check if this is a video-only stream
-            if self.detector.is_video_only_stream():
-                console.print("[bold yellow]⚠ WARNING: This appears to be a video-only stream URL![/bold yellow]")
-                console.print("[yellow]  Audio may be missing. Use the Master playlist URL instead.[/yellow]")
-                console.print("[yellow]  Master URLs typically contain '/primary/' and end with 'playlist.m3u8'[/yellow]")
-                console.print("")
         else:
             console.print(f"[green]✓ Video ID:[/green] {video_id}")
             if video_hash:
                 console.print(f"[green]✓ Video hash:[/green] {video_hash}")
 
         # Detect type (skip for YouTube/Kinescope/GetCourse/Skillshare/direct streams - yt-dlp handles them)
-        if source in (VideoSource.YOUTUBE, VideoSource.KINESCOPE, VideoSource.GETCOURSE, VideoSource.SKILLSHARE, VideoSource.DIRECT_STREAM):
+        if source in (VideoSource.YOUTUBE, VideoSource.KINESCOPE, VideoSource.GETCOURSE, VideoSource.SKILLSHARE, VideoSource.DIRECT_STREAM, VideoSource.WEBPAGE):
             video_type = VimeoType.PUBLIC
         else:
             video_type = self.detector.detect_type()
             console.print(f"[green]✓ Video type:[/green] {video_type.value}")
         
-        # Build command — prefer detection profile cookies file if browser extraction won't work
-        cookie_string = None
-        cookies_file = None
-        if not self.skip_cookies:
-            domain = urlparse(self.url).netloc
-            # Try detection profile cookies first (works without browser open, no admin needed)
-            cookies_file = self.cookie_manager.get_detection_profile_cookies_file(domain)
-            if cookies_file:
-                console.print(f"[dim]Using detection profile cookies for {domain}[/dim]")
-            elif cookies:
-                # Browser extraction succeeded earlier — let yt-dlp use the same browser
-                cookie_string = self.cookie_manager.get_cookie_string_for_ytdlp()
-            # else: both failed — pass neither, yt-dlp will use --no-cookies-from-browser
+        if source in (VideoSource.KINESCOPE, VideoSource.GETCOURSE, VideoSource.SKILLSHARE, VideoSource.DIRECT_STREAM):
+            self._resolve_video_only_stream()
 
         self.command_builder = CommandBuilder(
             video_id, video_hash, video_type,
-            self.password, cookie_string, original_url=self.url,
-            source=source, cookies_file=cookies_file,
-            referer_url=self.referer_url,
+            self.password, self.cookie_access.browser_arg if self.cookie_access else None,
+            original_url=self.url, source=source, referer_url=self.referer_url,
         )
-        
+
         # Show warnings
         if video_type == VimeoType.PASSWORD_PROTECTED and not self.password:
             console.print("[yellow]⚠ Video is password-protected. Use --password flag.[/yellow]")
             return False
         
         if video_type == VimeoType.LOGIN_REQUIRED:
-            console.print("[yellow]⚠ Video requires login. Using browser cookies.[/yellow]")
+            console.print("[yellow]⚠ Video requires login.[/yellow]")
         
         if video_type == VimeoType.EMBED_ONLY:
             console.print("[yellow]⚠ Video is embed-only. You may need the embedding page URL.[/yellow]")
         
         return True
-    
+
+    def _cookies_file(self):
+        """Context manager giving a temporary cookies file, or None if one isn't needed."""
+        return self.cookie_access.ytdlp_file() if self.cookie_access else nullcontext()
+
+    def _probe_webpage(self) -> bool:
+        """
+        Ask yt-dlp whether it can handle this page itself.
+
+        Tries with the login first, then without: stale cookies can be worse
+        than none. Leaves cookie_access set to whichever worked.
+        """
+        login = self.cookie_access
+        for access in ([login, None] if login else [None]):
+            if self._cancelled:
+                return False
+            self.cookie_access = access
+            with self._cookies_file() as cookies_file:
+                args = CommandBuilder(
+                    None, None, VimeoType.PUBLIC, self.password, access.browser_arg if access else None,
+                    original_url=self.url, source=VideoSource.WEBPAGE,
+                    cookies_file=cookies_file, referer_url=self.referer_url,
+                ).access_args()
+                info = self._read_json(get_ytdlp_command() + args + [
+                    "--dump-single-json", "--no-playlist", "--playlist-items", "1",
+                    "--no-warnings", "-q", self.url,
+                ])
+            if not info:
+                continue
+
+            entries = info.get("entries")
+            if entries is not None and not any(entries):
+                continue
+            self.title = info.get("title")
+            self.page_video = _video_identity(next(filter(None, entries)) if entries else info)
+            count = info.get("playlist_count") or 0
+            if count > 1:
+                self.notes.append(f"This page has {count} videos: only the first was downloaded")
+            return True
+
+        self.cookie_access = login
+        return False
+
+    def _read_json(self, cmd: list, timeout: int = 60) -> Optional[dict]:
+        """Run a command that prints JSON. Can be stopped by cancel()."""
+        try:
+            self._process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", env=child_env(),
+                creationflags=no_window_flags(), **new_group_flags(),
+            )
+            if self._cancelled:  # Cancelled while it was starting
+                kill_tree(self._process)
+            output, _ = self._process.communicate(timeout=timeout)
+            return json.loads(output) if self._process.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            self._stop_process()
+
+    def _stop_process(self) -> None:
+        """Make sure the current child process has gone, whatever happened."""
+        process, self._process = self._process, None
+        if process and process.poll() is None:
+            kill_tree(process)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+    def _scrape_webpage(self) -> tuple:
+        """Search the page source for a video URL. Returns (video_id, video_hash)."""
+        cookies = self.cookie_access.jar if self.cookie_access else None
+        found_urls = WebpageScraper(self.url, cookies).fetch_and_scan()
+        if not found_urls:
+            return None, None
+
+        best_url, source = found_urls[0]
+        console.print(f"[green]✓ Found embedded video:[/green] {source.value}")
+        console.print(f"[dim]  {best_url[:80]}{'...' if len(best_url) > 80 else ''}[/dim]")
+        if len(found_urls) > 1:
+            console.print(f"[dim]  (and {len(found_urls) - 1} more video URL(s) found)[/dim]")
+
+        # The page we found it on is the referer the video host expects
+        self.referer_url = self.referer_url or self.url
+        self.url = best_url
+        self.detector = VimeoDetector(best_url, cookies)
+        video_id, video_hash = self.detector.parse_url()
+        self.page_video = f"{source.value}:{video_id}" if source in (
+            VideoSource.VIMEO, VideoSource.YOUTUBE) else stream_key(best_url)
+        return video_id, video_hash
+
+    def _resolve_video_only_stream(self) -> None:
+        """
+        If the URL is a rendition without audio, switch to its master playlist.
+
+        Leaves the URL alone when the user has supplied the audio themselves,
+        when the stream has audio, or when we can't tell.
+        """
+        if self.audio_url:
+            self.detector.is_master_playlist = True  # Audio is taken care of
+            return
+
+        playlist = fetch_playlist(self.url, self.referer_url)
+        if playlist is None:
+            return
+        if is_master(playlist):
+            self.detector.is_master_playlist = True
+            return
+
+        streams = probe_media(self.url, self.referer_url, timeout=20)
+        if streams is None or not streams.has_video:
+            return
+        if streams.has_audio:
+            self.detector.is_master_playlist = True
+            return
+
+        master = find_master(self.url, self.referer_url)
+        if master:
+            console.print("[green]✓ This link is video only: using its master playlist, which has the audio[/green]")
+            self.url = master
+            self.detector.url = master
+            self.detector.is_master_playlist = True
+        else:
+            console.print("[bold yellow]⚠ WARNING: This link is video only and no master playlist was found.[/bold yellow]")
+            console.print("[yellow]  Use the master playlist URL or add the audio stream with --audio-url.[/yellow]")
+            self.detector.is_master_playlist = False
+
     def download(self, output_path: str = ".", use_aria2: bool = False,
                  dry_run: bool = False, fast: bool = False, filename: str = None,
-                 show_progress: bool = True) -> bool:
-        """Execute the download."""
+                 show_progress: bool = True, quality: str = QUALITY_BEST,
+                 max_height: Optional[int] = None, speed_limit: Optional[float] = None) -> bool:
+        """Execute the download for the command line."""
 
         if not self.command_builder:
             console.print("[red]Run analyze() first[/red]")
             return False
 
-        # Build command
-        cmd = self.command_builder.build_ytdlp_command(output_path, use_aria2, fast, filename)
+        options = dict(output_path=output_path, use_aria2=use_aria2, fast=fast,
+                       filename=filename, quality=quality, max_height=max_height, speed_limit=speed_limit)
 
         if dry_run:
             console.print("\n[cyan]Command that would be executed:[/cyan]")
-            console.print(self.command_builder.get_command_string(False, output_path, use_aria2, fast, filename))
+            console.print(self.command_builder.get_command_string(False, **options), markup=False)
+            if self.audio_url:
+                console.print("[dim]followed by the audio stream, then an ffmpeg mux[/dim]")
             return True
 
         console.print("\n[cyan]Starting download...[/cyan]\n")
 
         if show_progress:
-            return self._download_with_progress(cmd)
+            result = self._download_with_progress(options)
         else:
-            return self._download_simple(cmd)
+            def echo(line: str) -> None:
+                if not line.startswith(RESULT_PREFIX):
+                    console.print(line, markup=False, highlight=False)
+            result = self.execute(**options, machine_progress=False, on_line=echo)
 
-    def _download_simple(self, cmd: list) -> bool:
-        """Execute download without rich progress (fallback)."""
-        try:
-            result = subprocess.run(cmd, check=True)
-            console.print("\n[green]✓ Download completed successfully![/green]")
-            return True
-        except subprocess.CalledProcessError as e:
-            console.print(f"\n[red]✗ Download failed with error code {e.returncode}[/red]")
-            return False
-        except FileNotFoundError:
-            console.print("[red]✗ yt-dlp module not found. Please install it: pip install yt-dlp[/red]")
-            return False
+        for warning in result.warnings:
+            console.print(f"[bold yellow]⚠ {warning}[/bold yellow]")
+        if result.ok:
+            console.print("\n[green]✓ Download completed and checked[/green]")
+            console.print(f"Saved to: {result.path}", style="dim", markup=False)
+        else:
+            console.print("\n[red]✗ Download failed[/red]")
+            console.print(result.error, style="red", markup=False)
+        return result.ok
 
-    def _download_with_progress(self, cmd: list) -> bool:
+    def _download_with_progress(self, options: dict) -> DownloadResult:
         """Execute download with rich progress bar."""
-        parser = ProgressParser()
+        with Progress(
+            TextColumn("[bold blue]{task.description}"),
+            BarColumn(bar_width=40),
+            TaskProgressColumn(),
+            TextColumn("{task.fields[speed]}"),
+            TextColumn("{task.fields[eta]}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Starting...", total=100, speed="", eta="")
+
+            def on_progress(percent: float, speed: str, eta: str, status: str) -> None:
+                progress.update(task, completed=percent, description=status,
+                                speed=speed, eta=f"ETA {eta}" if eta else "")
+
+            def on_line(line: str) -> None:
+                # Show important messages outside the progress bar
+                if line.startswith(("ERROR:", "WARNING:", "[Merger]")):
+                    console.print(line, style="dim", markup=False)
+
+            return self.execute(**options, on_progress=on_progress, on_line=on_line)
+
+    def cancel(self) -> None:
+        """Stop the running download. Safe to call from another thread."""
+        self._cancelled = True
+        process = self._process
+        if process:
+            kill_tree(process)
+
+    def set_speed_limit(self, megabits: Optional[float]) -> bool:
+        """Change the limit of the running download. False if it has to wait for the next one."""
+        limiter = self._limiter
+        if not limiter or not megabits:
+            return False
+        limiter.set_limit(megabits)
+        return True
+
+    def reset_cancel(self) -> None:
+        """Allow a cancelled download to be started again."""
+        self._cancelled = False
+
+    def execute(self, output_path: str = ".", filename: Optional[str] = None,
+                on_progress: Optional[Callable[[float, str, str, str], None]] = None,
+                on_line: Optional[Callable[[str], None]] = None,
+                **options) -> DownloadResult:
+        """
+        Download, mux and then check the finished file.
+
+        Used by both the CLI and the GUI. Other options go to
+        CommandBuilder.build_ytdlp_command().
+        """
+        missing = missing_tools()
+        if missing:
+            return DownloadResult(False, error=(
+                f"{' and '.join(missing)} not found. Audio and video can't be joined or checked "
+                "without them, so please install ffmpeg and try again"))
+
+        if filename:
+            filename = self._free_name(output_path, filename)
+
+        if is_network_path(output_path):
+            # Working there would send everything across the network several times
+            options["temp_path"] = str(local_temp_folder())
+
+        limit = options.get("speed_limit")
+        self._limiter = SpeedLimiter(limit) if limit and can_throttle() else None
+        if self._limiter:
+            options["proxy"] = self._limiter.url
+
+        with self._limiter or nullcontext(), self._cookies_file() as cookies_file:
+            self.command_builder.cookies_file = cookies_file
+            try:
+                if self.audio_url:
+                    result = self._execute_separate_audio(output_path, filename, on_progress, on_line, options)
+                else:
+                    cmd = self.command_builder.build_ytdlp_command(output_path, filename=filename, **options)
+                    result = self._run_ytdlp(cmd, ProgressParser(on_progress), on_line)
+            finally:
+                self.command_builder.cookies_file = None
+                self._limiter = None
+
+        if result.ok:
+            if not self.audio_url:
+                result.path = remux_to_mp4_if_safe(result.path)
+            result.warnings = self.notes + result.warnings
+        elif LOGIN_ERROR.search(result.error or "") and not self.skip_cookies and not self.cookie_access:
+            reason = self.cookie_manager.problems[0] if self.cookie_manager.problems else "none were found for this site"
+            result.error += f" (No login cookies were used: {reason})"
+        return result
+
+    def _free_name(self, folder: str, filename: str) -> str:
+        """
+        A filename that no finished video in the folder is using.
+
+        yt-dlp takes a file with the right name as proof that it has already
+        downloaded this video, even when it's a different one.
+        """
+        stem = safe_filename(filename) or self.command_builder.default_basename()
+        try:
+            taken = {Path(name).stem.lower() for name in os.listdir(folder)
+                     if name.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".m4v"))}
+        except OSError:
+            return stem
+        candidate, n = stem, 2
+        while candidate.lower() in taken:
+            candidate, n = f"{stem} ({n})", n + 1
+        return candidate
+
+    def _execute_separate_audio(self, output_path: str, filename: Optional[str],
+                                on_progress, on_line, options: dict) -> DownloadResult:
+        """Download the video and audio streams separately, then mux them."""
+        builder = self.command_builder
+        temp_path = options.pop("temp_path", None)
+        work_dir = Path(temp_path or Path(output_path) / ".downloading") / uuid.uuid4().hex[:8]
+
+        def scaled(start: float, end: float):
+            if not on_progress:
+                return None
+            return lambda percent, speed, eta, status: on_progress(
+                start + (end - start) * percent / 100, speed, eta, status)
+
+        # Both are checked when they are muxed, so don't check them here
+        video_cmd = builder.build_ytdlp_command(str(work_dir), filename="video", **options)
+        video = self._run_ytdlp(video_cmd, ProgressParser(scaled(0, 90)), on_line, verify=False)
+        if not video.ok:
+            return video
+
+        audio_cmd = builder.build_ytdlp_command(
+            str(work_dir), filename="audio", url=self.audio_url, audio_only=True, **options)
+        audio = self._run_ytdlp(audio_cmd, ProgressParser(scaled(90, 100)), on_line, verify=False)
+        if not audio.ok:
+            audio.error = f"Audio stream: {audio.error}" if audio.error else None
+            return audio
+
+        if on_progress:
+            on_progress(100.0, "", "", "Merging audio and video...")
+        stem = Path(output_path) / (safe_filename(filename) if filename else builder.default_basename())
+        result = mux_streams(video.path, audio.path, work_dir / stem.name if temp_path else stem)
+        if result.ok and temp_path:
+            target = unique_path(stem.with_name(Path(result.path).name))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            result.path = shutil.move(result.path, str(target))
+        if result.ok:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        else:
+            result.error = f"{result.error}. The separate files are in {work_dir}"
+        return result
+
+    def _run_ytdlp(self, cmd: list, parser: ProgressParser,
+                   on_line: Optional[Callable[[str], None]] = None,
+                   verify: bool = True) -> DownloadResult:
+        """Run one yt-dlp command to completion and check what it produced."""
+        if self._cancelled:
+            return DownloadResult(False, error="Cancelled", cancelled=True)
 
         try:
-            process = subprocess.Popen(
+            self._process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
                 encoding='utf-8',
-                errors='replace'
+                errors='replace',
+                env=child_env(),
+                creationflags=no_window_flags(),
+                **new_group_flags(),
             )
+            if self._cancelled:  # Cancelled while it was starting
+                kill_tree(self._process)
+            for line in self._process.stdout:
+                parser.parse_line(line)
+                if on_line and line.strip():
+                    on_line(line.rstrip())
+            returncode = self._process.wait()
+        except OSError as e:
+            return DownloadResult(False, error=f"Could not run yt-dlp: {e}")
+        finally:
+            self._stop_process()  # Still running if we were interrupted with Ctrl+C
 
-            with Progress(
-                TextColumn("[bold blue]{task.description}"),
-                BarColumn(bar_width=40),
-                TaskProgressColumn(),
-                DownloadColumn(),
-                TransferSpeedColumn(),
-                TimeRemainingColumn(),
-                console=console,
-                transient=False,
-            ) as progress:
-                task = progress.add_task("Downloading...", total=100)
+        if self._cancelled:
+            return DownloadResult(False, error="Cancelled", cancelled=True)
+        if returncode != 0:
+            return DownloadResult(False, error=parser.error or f"yt-dlp exited with code {returncode}")
 
-                for line in process.stdout:
-                    if parser.parse_line(line):
-                        progress.update(
-                            task,
-                            completed=parser.percent,
-                            description=parser.status[:30] + "..." if len(parser.status) > 30 else parser.status
-                        )
-
-                    # Also show non-progress lines that might be important
-                    if not parser.PROGRESS_PATTERN.search(line):
-                        stripped = line.strip()
-                        if stripped and not stripped.startswith('[download]'):
-                            # Show important messages outside progress bar
-                            if any(x in stripped.lower() for x in ['error', 'warning', 'merger', 'extracting']):
-                                console.print(f"[dim]{stripped}[/dim]")
-
-                process.wait()
-
-            if process.returncode == 0:
-                console.print("\n[green]✓ Download completed successfully![/green]")
-                if parser.destination:
-                    console.print(f"[dim]Saved to: {parser.destination}[/dim]")
-                return True
-            else:
-                console.print(f"\n[red]✗ Download failed with error code {process.returncode}[/red]")
-                return False
-
-        except FileNotFoundError:
-            console.print("[red]✗ yt-dlp module not found. Please install it: pip install yt-dlp[/red]")
-            return False
-        except Exception as e:
-            console.print(f"[red]✗ Download error: {e}[/red]")
-            return False
+        info = parser.file_info or {}
+        if not verify:
+            path = info.get("filepath")
+            if path and os.path.isfile(path):
+                return DownloadResult(True, path)
+            return DownloadResult(False, error="yt-dlp finished but the output file is missing")
+        return verify_download(
+            info.get("filepath"),
+            expected_duration=info.get("duration"),
+            # "video+audio" means two streams were chosen, so both must be there
+            expect_audio="+" in (info.get("format_id") or ""),
+        )
 
     def list_formats(self) -> bool:
         """List available formats for the video."""
@@ -385,14 +695,15 @@ class VimeoDownloader:
             console.print("[red]Run analyze() first[/red]")
             return False
 
-        url = self.command_builder.get_url()
-        cmd = [sys.executable, "-m", "yt_dlp", "-F", "--no-cookies-from-browser", url]
-
         console.print("\n[cyan]Available formats:[/cyan]\n")
 
         try:
-            subprocess.run(cmd, check=True)
+            with self._cookies_file() as cookies_file:
+                self.command_builder.cookies_file = cookies_file
+                cmd = (get_ytdlp_command() + self.command_builder.access_args()
+                       + ["-F", "--no-playlist", self.command_builder.get_url()])
+                subprocess.run(cmd, check=True, env=child_env())
             return True
-        except subprocess.CalledProcessError as e:
-            console.print(f"\n[red]✗ Failed to list formats[/red]")
+        except (subprocess.CalledProcessError, OSError):
+            console.print("\n[red]✗ Failed to list formats[/red]")
             return False

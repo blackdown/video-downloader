@@ -7,15 +7,19 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
 
+from core.runtime import default_output_folder, settings_path as default_settings_path
+
 
 @dataclass
 class AppSettings:
     """Application settings that persist between sessions."""
 
-    output_folder: str = field(default_factory=lambda: str(Path.home() / "Videos"))
+    output_folder: str = field(default_factory=lambda: str(default_output_folder()))
     temp_folder: str = ".downloading"
     quality_cap_1080p: bool = False
+    prefer_h264: bool = False  # H.264 + AAC in MP4 rather than the highest resolution
     fast_mode: bool = False
+    speed_limit: int = 20  # Mbit/s, or 0 for none
     use_aria2: bool = False
     no_cookies: bool = False
     browser: str = "chrome"
@@ -29,7 +33,7 @@ class AppSettings:
     @classmethod
     def load(cls, settings_path: Optional[str] = None) -> "AppSettings":
         """Load settings from JSON file."""
-        path = Path(settings_path) if settings_path else Path("settings.json")
+        path = Path(settings_path) if settings_path else default_settings_path()
 
         if path.exists():
             try:
@@ -56,9 +60,3 @@ class AppSettings:
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-
-    def get_format_string(self) -> str:
-        """Get yt-dlp format string based on quality settings."""
-        if self.quality_cap_1080p:
-            return "bv*[height<=1080]+ba/b[height<=1080]"
-        return "bv*+ba/b"
