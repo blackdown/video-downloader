@@ -32,6 +32,28 @@ video.m3u8
 
 
 class _Handler(http.server.SimpleHTTPRequestHandler):
+    slow_connections = 0
+    lock = threading.Lock()
+
+    def do_GET(self):
+        if not self.path.startswith("/slow/"):
+            return super().do_GET()
+        # A segment that takes a minute to arrive
+        with self.lock:
+            _Handler.slow_connections += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Length", str(600 * 20000))
+            self.end_headers()
+            for _ in range(600):
+                self.wfile.write(bytes(20000))
+                time.sleep(0.1)
+        except OSError:
+            pass  # They hung up
+        finally:
+            with self.lock:
+                _Handler.slow_connections -= 1
+
     def end_headers(self):
         self.send_header("Set-Cookie", "selftest=ok; Max-Age=86400")
         super().end_headers()
@@ -89,6 +111,40 @@ def _check_download(url: str, folder: Path) -> str:
     return f"{Path(result.path).name} has video and audio"
 
 
+def _check_cancel(url: str, folder: Path) -> str:
+    """Cancelling has to stop the traffic, not just what the window says."""
+    (folder / "slow.m3u8").write_text("#EXTM3U\n#EXT-X-TARGETDURATION:4\n" + "".join(
+        f"#EXTINF:4,\n/slow/{n}.ts\n" for n in range(20)) + "#EXT-X-ENDLIST\n")
+    downloader = VimeoDownloader(f"{url}/slow.m3u8", skip_cookies=True, audio_url="unused")
+    if not downloader.analyze():
+        raise RuntimeError("The test stream was not recognised")
+    results = []
+    thread = threading.Thread(target=lambda: results.append(downloader.execute(str(folder / "cancelled"), "test")))
+    thread.start()
+    end = time.monotonic() + 60
+    while _Handler.slow_connections < 2 and time.monotonic() < end:
+        time.sleep(0.1)
+    if not _Handler.slow_connections:
+        downloader.cancel()
+        raise RuntimeError(f"The download did not start: {results}")
+    time.sleep(2)
+
+    start = time.monotonic()
+    downloader.cancel()
+    while (_Handler.slow_connections or thread.is_alive()) and time.monotonic() < start + 20:
+        time.sleep(0.05)
+    seconds = time.monotonic() - start
+    if _Handler.slow_connections or thread.is_alive():
+        raise RuntimeError(f"Still downloading {seconds:.0f}s after being cancelled "
+                           f"({_Handler.slow_connections} connections)")
+    time.sleep(3)
+    if _Handler.slow_connections:
+        raise RuntimeError("The download started again after being cancelled")
+    if not results[0].cancelled:
+        raise RuntimeError(f"Expected a cancelled download: {results}")
+    return f"all traffic stopped after {seconds:.1f}s"
+
+
 def _check_detection(url: str, folder: Path) -> str:
     (folder / "page.html").write_text(PAGE)
     videos = browser_detect.BrowserDetector(headless=True).detect_videos(f"{url}/page.html")
@@ -135,6 +191,7 @@ def run(report_path: str) -> int:
             ("Bundled tools", _check_tools),
             ("Window", _check_window),
             ("Download and mux", lambda: _check_download(url, folder)),
+            ("Cancel", lambda: _check_cancel(url, folder)),
             ("Detect Videos", lambda: _check_detection(url, folder)),
             ("Login profile", _check_login),
         ):
