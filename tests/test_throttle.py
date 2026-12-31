@@ -1,6 +1,5 @@
 """The steady speed limit."""
 
-import collections
 import http.server
 import socket
 import socketserver
@@ -12,7 +11,7 @@ import pytest
 
 import core.downloader as downloader
 from core.downloader import VimeoDownloader
-from core.throttle import BUFFER_SECONDS, CATCH_UP_SECONDS, SpeedLimiter
+from core.throttle import CATCH_UP_SECONDS, CHUNK, SpeedLimiter
 
 SIZE = 1_500_000
 
@@ -20,7 +19,7 @@ SIZE = 1_500_000
 @pytest.fixture
 def source():
     """A server with no limit of its own, which notes when each byte left."""
-    sent = collections.Counter()
+    sent = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -34,7 +33,7 @@ def source():
             self.end_headers()
             for _ in range(SIZE // 5000):
                 self.wfile.write(bytes(5000))
-                sent[int(time.monotonic() * 4)] += 5000
+                sent.append((time.monotonic(), 5000))
 
     class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
@@ -52,21 +51,32 @@ def get(limiter, url):
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30).read()
 
 
+def busiest_second(sent):
+    """The most bytes in any one second, from a list of (time, size)."""
+    return max(sum(size for t, size in sent if start <= t < start + 1) for start, _ in sent)
+
+
 @pytest.mark.parametrize("oversleep", [0, 0.06, 0.2])
 def test_limit_is_kept_without_bursts(source, monkeypatch, oversleep):
     sleep = time.sleep
     monkeypatch.setattr("core.throttle.time.sleep", lambda seconds: sleep(seconds + oversleep))
+    taken = []
+
+    class Watched(SpeedLimiter):
+        def _wait_turn(self, size):
+            super()._wait_turn(size)
+            taken.append((time.monotonic(), size))
+
     rate = 500_000  # 4 Mbit/s, so three seconds
-    with SpeedLimiter(4) as limiter:
+    with Watched(4) as limiter:
         start = time.monotonic()
         assert len(get(limiter, source.url)) == SIZE
         assert time.monotonic() - start > 2.5
-    # Over any second: the limit, plus catching up after a stall, plus what the
-    # connection holds in its buffers. A burst would be the whole file at once.
-    allowed = rate * (1 + CATCH_UP_SECONDS + BUFFER_SECONDS) + 50_000
-    quarters = [source.sent[t] for t in range(min(source.sent), max(source.sent) + 1)]
-    seconds = [sum(quarters[i:i + 4]) for i in range(len(quarters))]
-    assert max(seconds) < allowed < SIZE / 2, f"{quarters} is over {allowed}"
+    # What the app takes: the limit, plus catching up after a stall
+    assert busiest_second(taken) <= rate * (1 + CATCH_UP_SECONDS) + 2 * CHUNK
+    # What the server sends can run ahead by whatever the system holds in its
+    # network buffers, about 300 kB on a Mac. A burst would be the whole file.
+    assert busiest_second(source.sent) < rate + 500_000, source.sent[::20]
 
 
 def test_full_speed_when_the_computer_oversleeps(source, monkeypatch):
