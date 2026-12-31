@@ -2,19 +2,6 @@
 
 Multi-platform video downloader with a GUI, automatic platform detection, browser-based video scanning, and authenticated site support.
 
-## Supported Platforms
-
-| Platform | Notes |
-|----------|-------|
-| **YouTube** | Public videos |
-| **Vimeo** | Public, unlisted, password-protected, embed-only |
-| **Kinescope** | HLS master playlists |
-| **GetCourse** | HLS proxy streams |
-| **Skillshare** | Cloudflare Stream (requires login profile) |
-| **Patreon / Mux** | `stream.mux.com` — use Source page field |
-| **Direct HLS** | Any `.m3u8` stream URL |
-| **Other sites** | Any page yt-dlp supports: paste the page URL |
-
 ## GUI Usage
 
 Run the GUI:
