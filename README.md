@@ -160,6 +160,12 @@ venv/bin/pip install -r requirements.txt pyinstaller
 
 GitHub also tests and builds both apps when code is pushed. They are under **Artifacts** on each run in [Actions](../../actions) for 14 days. To check a finished app, run it with `--self-test report.txt`.
 
+### Release
+
+1. Publish a release with a new tag, such as `1.3.0`. The Mac app takes its version from the tag.
+2. In [Actions](../../actions), run **Test and build** on that tag and wait for it to pass.
+3. Run **Attach apps to release** and enter the tag.
+
 Changes are listed in the [changelog](CHANGELOG.md).
 
 ## Licence

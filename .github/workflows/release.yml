@@ -1,0 +1,60 @@
+name: Attach apps to release
+
+# Started by hand. Copies the tested apps from the build of a release's tag onto
+# its release page. The release must be published first, as that makes the tag,
+# and "Test and build" must have passed for it since.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as 1.2.0
+        required: true
+
+permissions:
+  contents: write  # To edit the release
+  actions: read
+
+jobs:
+  attach:
+    name: Attach apps
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Find the build
+        run: |
+          gh release view "$TAG" --json url --jq .url
+          sha=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
+          run=$(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?head_sha=$sha&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          if [ -z "$run" ]; then
+            echo "::error::No successful build of $TAG. Run 'Test and build' on that tag first"
+            exit 1
+          fi
+          echo "Using build $run of $sha"
+          echo "RUN=$run" >> "$GITHUB_ENV"
+      - name: Download the apps
+        run: |
+          gh run download "$RUN" -n VideoDownloader-Windows -D apps
+          gh run download "$RUN" -n VideoDownloader-macOS -D apps
+          ls -l apps
+      - name: Check the Mac app's version
+        run: |
+          python3 - <<'EOF'
+          import os, plistlib, zipfile
+          app = zipfile.ZipFile("apps/VideoDownloader-macOS.zip")
+          info = plistlib.loads(app.read("Video Downloader.app/Contents/Info.plist"))
+          version, tag = info["CFBundleShortVersionString"], os.environ["TAG"]
+          print("Mac app version", version)
+          if version != tag:
+              raise SystemExit(f"::error::The Mac app is version {version}, not {tag}. "
+                               "Run 'Test and build' on the tag, then try again")
+          EOF
+      - name: Attach them
+        run: |
+          gh release upload "$TAG" apps/VideoDownloader.exe apps/VideoDownloader-macOS.zip --clobber
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
