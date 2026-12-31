@@ -142,7 +142,7 @@ Download `VideoDownloader-macOS.zip` from the [Releases](../../releases) page. I
 xattr -dr com.apple.quarantine "/Applications/Video Downloader.app"
 ```
 
-Build the app with yt-dlp and ffmpeg included:
+To build it yourself:
 
 ```bash
 brew install ffmpeg
