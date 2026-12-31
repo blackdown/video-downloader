@@ -137,6 +137,11 @@ python video_dl.py "URL" [OPTIONS]
 
 ### macOS: Standalone App
 
+Download `VideoDownloader-macOS.zip` from the [Releases](../../releases) page. It is for Apple Silicon Macs, and yt-dlp and ffmpeg are included. Unzip it and move the app to Applications. The app isn't notarised by Apple, so macOS may block it the first time. To allow it:
+```bash
+xattr -dr com.apple.quarantine "/Applications/Video Downloader.app"
+```
+
 Build the app with yt-dlp and ffmpeg included:
 
 ```bash

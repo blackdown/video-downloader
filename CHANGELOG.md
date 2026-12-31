@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-31)
 
 ### Added
 - **Right-click menu** with Cut, Copy and Paste in every text box
@@ -79,4 +79,3 @@
 
 ### Dependencies
 - Added `playwright-stealth >= 2.0.0`
-- Added `cryptography >= 41.0.0` (AES-256-GCM cookie decryption for detection profile)
