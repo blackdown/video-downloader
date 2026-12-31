@@ -2,6 +2,9 @@
 Main application window for the Video Downloader GUI.
 """
 
+import time
+from tkinter import filedialog
+
 import customtkinter as ctk
 from typing import Optional
 
@@ -11,6 +14,7 @@ from .models.settings import AppSettings
 from .managers.queue_manager import QueueManager
 from .managers.event_processor import EventProcessor
 from .managers.logger import get_logger
+from .widgets import context_menu
 from .widgets.url_input import URLInput
 from .widgets.queue_list import QueueList
 from .widgets.settings_panel import SettingsPanel
@@ -50,6 +54,10 @@ class MainWindow(ctk.CTk):
         self.events = EventProcessor()
         self.queue_manager = QueueManager(self.settings, self.events)
         self.queue_manager.set_item_updated_callback(self._on_item_updated)
+
+        self._speed_limit = self.settings.speed_limit
+        self._message_until = 0.0  # Leave the status bar alone until then
+        context_menu.install(self)
 
         # Track selected item for stream warning
         self._selected_item_id: Optional[str] = None
@@ -112,6 +120,12 @@ class MainWindow(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"),
         )
         queue_label.grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
+
+        queue_file_frame = ctk.CTkFrame(queue_frame, fg_color="transparent")
+        queue_file_frame.grid(row=0, column=0, sticky="e", padx=8, pady=(8, 4))
+        for text, command in (("Import", self._on_import_queue), ("Export", self._on_export_queue)):
+            ctk.CTkButton(queue_file_frame, text=text, width=64, height=24, command=command,
+                          fg_color="gray40", hover_color="gray50").pack(side="left", padx=(4, 0))
 
         self.queue_list = QueueList(
             queue_frame,
@@ -218,6 +232,8 @@ class MainWindow(ctk.CTk):
 
     def _update_status_bar(self) -> None:
         """Update the status bar with queue statistics."""
+        if time.monotonic() < self._message_until:
+            return
         stats = self.queue_manager.get_stats()
 
         if stats["downloading"] > 0:
@@ -262,10 +278,46 @@ class MainWindow(ctk.CTk):
             for item in items:
                 self.queue_list.add_item(item)
             self.log.info(f"Added {len(items)} items from batch file")
-            self.status_bar.configure(text=f"Added {len(items)} items from batch file")
+            self._show_message(f"Added {len(items)} items from batch file")
         except FileNotFoundError as e:
             self.log.error(f"Batch file error: {e}")
             self._show_error(str(e))
+
+    def _on_export_queue(self) -> None:
+        """Save the queue to a file."""
+        if not self.queue_manager.get_all_items():
+            self._show_error("There is nothing in the queue to export")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Export Queue", defaultextension=".json", initialfile="download-queue.json",
+            filetypes=[("Download queue", "*.json")])
+        if not path:
+            return
+        try:
+            saved, left_out = self.queue_manager.export_queue(path)
+        except OSError as e:
+            self.log.error(f"Could not export the queue: {e}")
+            self._show_error(f"Could not save the file: {e.strerror or e}")
+            return
+        self.log.info(f"Exported {saved} item(s), left out {left_out} finished")
+        self._show_message(f"Exported {saved} video(s)" + (f", leaving out {left_out} finished" if left_out else ""))
+
+    def _on_import_queue(self) -> None:
+        """Add the videos from an exported queue."""
+        path = filedialog.askopenfilename(
+            parent=self, title="Import Queue", filetypes=[("Download queue", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            items, skipped = self.queue_manager.import_queue(path)
+        except (OSError, ValueError) as e:
+            self.log.error(f"Could not import the queue: {e}")
+            self._show_error(str(e))
+            return
+        for item in items:
+            self.queue_list.add_item(item)
+        self.log.info(f"Imported {len(items)} item(s), {skipped} already in the queue")
+        self._show_message(f"Imported {len(items)} video(s)" + (f", {skipped} already in the queue" if skipped else ""))
 
     def _on_item_remove(self, item_id: str) -> None:
         """Handle item removal."""
@@ -379,17 +431,27 @@ class MainWindow(ctk.CTk):
         if errors:
             self._show_error(f"Added {added} videos, {len(errors)} failed")
         elif added > 0:
-            self.status_bar.configure(text=f"Added {added} video(s) to queue")
+            self._show_message(f"Added {added} video(s) to queue")
 
     def _on_settings_changed(self, settings: AppSettings) -> None:
         """Handle settings change."""
         self.log.info("Settings changed")
         self.settings = settings
+        if settings.speed_limit != self._speed_limit:
+            self._speed_limit = settings.speed_limit
+            if not self.queue_manager.apply_speed_limit():
+                self._show_message("The speed limit applies from the next download")
+
+    def _show_message(self, message: str) -> None:
+        """Show a message for a few seconds, as the queue's status would replace it at once."""
+        self._message_until = time.monotonic() + 5
+        self.status_bar.configure(text=message, text_color="gray60")
 
     def _show_error(self, message: str) -> None:
         """Show an error message."""
+        self._message_until = time.monotonic() + 5
         self.status_bar.configure(text=f"Error: {message}", text_color="#ff6666")
-        self.after(3000, lambda: self.status_bar.configure(text_color="gray60"))
+        self.after(5000, lambda: self.status_bar.configure(text_color="gray60"))
 
     def _on_close(self) -> None:
         """Handle window close."""

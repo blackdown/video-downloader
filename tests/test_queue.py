@@ -182,3 +182,31 @@ def test_same_video_from_every_page_is_downloaded_once(server, site, tmp_path, m
     assert lessons.count(Status.COMPLETED) == 1 and lessons.count(Status.ERROR) == 2
     assert all("Detect Videos" in i.error_message for i in items if i.status == Status.ERROR)
     assert items[3].status == Status.COMPLETED
+
+
+def test_export_and_import(queue, tmp_path):
+    first = queue.add_url("https://example.invalid/a.m3u8", "1.1 Tea é", "https://example.invalid/page",
+                          "https://example.invalid/audio.m3u8")
+    done = queue.add_url("https://example.invalid/b")
+    failed = queue.add_url("https://example.invalid/bad")
+    queue.pause()
+    done.status, failed.status = Status.COMPLETED, Status.ERROR
+    path = str(tmp_path / "queue.json")
+    assert queue.export_queue(path) == (2, 1)
+
+    other = QueueManager(AppSettings(), EventProcessor())
+    other.pause()
+    items, skipped = other.import_queue(path)
+    assert skipped == 0 and [i.url for i in items] == [first.url, failed.url]
+    assert (items[0].custom_filename, items[0].referer_url, items[0].audio_url) == (
+        first.custom_filename, first.referer_url, first.audio_url)
+    assert other.import_queue(path) == ([], 2)
+
+
+@pytest.mark.parametrize("text", ["https://example.invalid/a", "[]", '{"videos": [{"url": "x"}]}',
+                                  '{"type": "video-downloader-queue", "videos": [{"url": "x"}, {"url": 5, "filename": 2}]}'])
+def test_import_refuses_other_files(queue, tmp_path, text):
+    (tmp_path / "other.json").write_text(text)
+    with pytest.raises(ValueError):
+        queue.import_queue(str(tmp_path / "other.json"))
+    assert not queue.get_all_items()

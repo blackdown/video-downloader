@@ -105,7 +105,7 @@ def _check_download(url: str, folder: Path) -> str:
     downloader = VimeoDownloader(f"{url}/master.m3u8", skip_cookies=True)
     if not downloader.analyze():
         raise RuntimeError("The test stream was not recognised")
-    result = downloader.execute(str(folder / "out"), filename="test")
+    result = downloader.execute(str(folder / "out"), filename="test", speed_limit=50)
     if not (result.ok and result.has_audio):
         raise RuntimeError(result.error or "The file has no audio")
     return f"{Path(result.path).name} has video and audio"

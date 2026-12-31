@@ -89,13 +89,17 @@ This works for any site where the video URL isn't visible in the page source.
 
 ### Sharing the Connection
 
-A download uses all the bandwidth it can get. To leave some for everything else in the building, choose a **Speed limit** in Settings: about half to two thirds of your line speed is a good start. It applies from the next download, and speeds are shown in Mbit/s so they can be compared with a speed test. **Fast mode** opens more connections, which takes a bigger share from other devices. It has no effect when there is a limit.
+Without a limit, a download uses all the bandwidth it can get. The app starts with a **Speed limit** of 20 Mbit/s to leave some for everything else in the building. You can change it in Settings: about half to two thirds of your line speed is a good start. The command line has no limit unless you add `--limit`. You can change a limit during a download, but turning one on or off only applies from the next download (or click **Cancel** then **Start**). Speeds are shown in Mbit/s so they can be compared with a speed test. **Fast mode** opens more connections, which takes a bigger share from other devices. It has no effect when there is a limit.
 
 If the output folder is on a network drive, videos are put together on this computer and copied across once at the end.
 
 ### Batch Files
 
 Click **Batch File** to load a `.txt` file with one URL per line. Lines starting with `#` are ignored.
+
+### Saving the Queue
+
+**Export** saves the unfinished videos in the queue, with their names, source pages and separate audio links. **Import** adds them back later or on another computer. Some sites' stream links expire, so an old export may need a fresh Detect Videos scan. Stream links can also contain access to members-only videos, so take care who you share the file with.
 
 ---
 
@@ -233,6 +237,7 @@ video-downloader/
 ├── core/
 │   ├── runtime.py       # Packaged/source and OS differences
 │   ├── stream_detect.py # Sorts a page's requests into videos
+│   ├── throttle.py      # Steady speed limit for downloads
 │   ├── lesson_menu.py   # Finds the menu of lessons on a course page
 │   ├── detector.py      # URL and platform detection
 │   ├── downloader.py    # Download orchestration

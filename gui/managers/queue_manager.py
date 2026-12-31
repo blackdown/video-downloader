@@ -2,13 +2,16 @@
 Queue state management for the GUI.
 """
 
-from typing import Callable, Dict, List, Optional, Set
+import json
+from typing import Callable, Dict, List, Optional, Set, Tuple
 from pathlib import Path
 
 from ..models.queue_item import QueueItem, QueueStatus
 from ..models.settings import AppSettings
 from .download_worker import DownloadWorker
 from .event_processor import EventProcessor, EventType, GUIEvent
+
+QUEUE_FILE_TYPE = "video-downloader-queue"
 
 
 class QueueManager:
@@ -92,6 +95,51 @@ class QueueManager:
 
         return self.add_urls(urls)
 
+    def export_queue(self, path: str) -> Tuple[int, int]:
+        """
+        Save the queue so it can be loaded again later or on another computer.
+
+        Finished videos are left out, unless there is nothing else to save.
+        Returns how many were saved and how many were left out.
+        """
+        everything = self.get_all_items()
+        items = [i for i in everything if i.status != QueueStatus.COMPLETED] or everything
+        videos = []
+        for item in items:
+            video = {"url": item.url, "filename": item.custom_filename, "source_page": item.referer_url,
+                     "audio_url": item.audio_url}
+            videos.append({key: value for key, value in video.items() if value})
+        Path(path).write_text(json.dumps({"type": QUEUE_FILE_TYPE, "version": 1, "videos": videos},
+                                         indent=2, ensure_ascii=False), encoding="utf-8")
+        return len(items), len(everything) - len(items)
+
+    def import_queue(self, path: str) -> Tuple[List[QueueItem], int]:
+        """
+        Add the videos from an exported queue.
+
+        Returns the new items and how many were already in the queue. Raises
+        ValueError, without adding anything, if it isn't an exported queue.
+        """
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        except ValueError:
+            data = None
+        videos = data.get("videos") if isinstance(data, dict) and data.get("type") == QUEUE_FILE_TYPE else None
+        fields = ("url", "filename", "source_page", "audio_url")
+        if not isinstance(videos, list) or not all(
+                isinstance(v, dict) and str(v.get("url", "")).strip()
+                and all(isinstance(v.get(f), (str, type(None))) for f in fields) for v in videos):
+            raise ValueError("This isn't a queue exported from Video Downloader")
+
+        present = {(i.url, i.audio_url) for i in self._items.values()}
+        items = []
+        for video in videos:
+            url, filename, page, audio = (video.get(f) for f in fields)
+            if (url.strip(), audio or None) not in present:
+                items.append(self.add_url(url, filename, page, audio))
+                present.add((items[-1].url, items[-1].audio_url))
+        return items, len(videos) - len(items)
+
     def remove_item(self, item_id: str) -> None:
         """Remove an item from the queue."""
         if item_id in self._workers:
@@ -134,6 +182,11 @@ class QueueManager:
     def pause(self) -> None:
         """Pause queue processing (finish current downloads but don't start new ones)."""
         self._is_running = False
+
+    def apply_speed_limit(self) -> bool:
+        """Use the new limit straight away. False if a running download can't change."""
+        return all([self._workers[item_id].set_speed_limit(self.settings.speed_limit)
+                    for item_id in self._downloading if item_id in self._workers])
 
     def cancel_all(self) -> None:
         """Cancel everything being downloaded, analysed or waiting to be analysed."""

@@ -3,7 +3,9 @@
 ## Unreleased
 
 ### Added
-- **Speed limit** in Settings and `--limit` on the command line, so that a download leaves bandwidth for other devices
+- **Right-click menu** with Cut, Copy and Paste in every text box
+- **Export** and **Import** for the download queue
+- **Speed limit** in Settings (20 Mbit/s to begin with) and `--limit` on the command line, so that a download leaves bandwidth for other devices. Data arrives evenly instead of in bursts, and the limit can be changed during a download
 - **Whole courses**: Detect Videos recognises a menu of lessons on most course sites, opens folded chapters and visits every lesson. It can also count through numbered lesson addresses
 - **Lists of videos**: Detect Videos opens every video on a page that only links to them, such as a Patreon collection
 - **Lesson names and numbers**: files from a course are named after their lessons and numbered in order

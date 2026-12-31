@@ -123,7 +123,8 @@ class CommandBuilder:
                             max_height: Optional[int] = None, machine_progress: bool = True,
                             url: Optional[str] = None, audio_only: bool = False,
                             speed_limit: Optional[float] = None,
-                            temp_path: Optional[str] = None) -> List[str]:
+                            temp_path: Optional[str] = None,
+                            proxy: Optional[str] = None) -> List[str]:
         """
         Build yt-dlp command with appropriate flags.
 
@@ -134,9 +135,11 @@ class CommandBuilder:
             url: Download this instead of the detected URL (used for a separate audio stream)
             audio_only: Fetch the best audio only
             speed_limit: Most bandwidth to use, in Mbit/s
+            proxy: Address of a SpeedLimiter, which then does the limiting
             temp_path: Folder for unfinished files, instead of one in output_path
         """
-        # yt-dlp applies its limit to each connection, so a limit needs just the one
+        # A second connection would only add to the bursts. yt-dlp also applies its own
+        # limit to each one separately.
         connections = 1 if speed_limit else FAST_CONNECTIONS if fast else CONNECTIONS
         cmd = get_ytdlp_command() + [
             "-N", str(connections),
@@ -155,7 +158,9 @@ class CommandBuilder:
             "--no-playlist", "--playlist-items", "1",
             "--print", RESULT_TEMPLATE,
         ]
-        if speed_limit:
+        if proxy:
+            cmd += ["--proxy", proxy]
+        elif speed_limit:
             cmd += ["--limit-rate", str(round(speed_limit * 1_000_000 / 8))]
         if machine_progress:
             cmd += ["--progress-template", PROGRESS_TEMPLATE]

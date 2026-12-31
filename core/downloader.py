@@ -24,6 +24,7 @@ from .media import (
     verify_download, unique_path,
 )
 from .playlist import fetch_playlist, find_master, is_master
+from .throttle import SpeedLimiter, can_throttle
 from .stream_detect import stream_key
 from .runtime import (
     child_env, get_ytdlp_command, is_network_path, kill_tree, local_temp_folder, new_group_flags, no_window_flags,
@@ -235,6 +236,7 @@ class VimeoDownloader:
         self.command_builder = None
         self._process: Optional[subprocess.Popen] = None
         self._cancelled = False
+        self._limiter: Optional[SpeedLimiter] = None
 
     def analyze(self) -> bool:
         """Analyse the video and prepare for download."""
@@ -517,6 +519,14 @@ class VimeoDownloader:
         if process:
             kill_tree(process)
 
+    def set_speed_limit(self, megabits: Optional[float]) -> bool:
+        """Change the limit of the running download. False if it has to wait for the next one."""
+        limiter = self._limiter
+        if not limiter or not megabits:
+            return False
+        limiter.set_limit(megabits)
+        return True
+
     def reset_cancel(self) -> None:
         """Allow a cancelled download to be started again."""
         self._cancelled = False
@@ -544,7 +554,12 @@ class VimeoDownloader:
             # Working there would send everything across the network several times
             options["temp_path"] = str(local_temp_folder())
 
-        with self._cookies_file() as cookies_file:
+        limit = options.get("speed_limit")
+        self._limiter = SpeedLimiter(limit) if limit and can_throttle() else None
+        if self._limiter:
+            options["proxy"] = self._limiter.url
+
+        with self._limiter or nullcontext(), self._cookies_file() as cookies_file:
             self.command_builder.cookies_file = cookies_file
             try:
                 if self.audio_url:
@@ -554,6 +569,7 @@ class VimeoDownloader:
                     result = self._run_ytdlp(cmd, ProgressParser(on_progress), on_line)
             finally:
                 self.command_builder.cookies_file = None
+                self._limiter = None
 
         if result.ok:
             if not self.audio_url:

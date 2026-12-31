@@ -60,6 +60,10 @@ class DownloadWorker:
             except Exception as e:
                 self.log.error(f"[{self.item.id}] Error terminating process: {e}")
 
+    def set_speed_limit(self, megabits: int) -> bool:
+        """Change the limit now if possible. False if it has to wait for the next download."""
+        return self._downloader is not None and self._downloader.set_speed_limit(megabits)
+
     def is_running(self) -> bool:
         """Check if the worker is currently running."""
         return self._thread is not None and self._thread.is_alive()

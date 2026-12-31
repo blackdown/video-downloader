@@ -65,6 +65,8 @@ class SettingsPanel(ctk.CTkFrame):
 
         entry = ctk.CTkEntry(frame, height=28)
         entry.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        for event in ("<Return>", "<FocusOut>"):  # Typed or pasted
+            entry.bind(event, lambda _: self._save_folder(entry, setting_key))
 
         browse_btn = ctk.CTkButton(
             frame,
@@ -246,6 +248,18 @@ class SettingsPanel(ctk.CTkFrame):
         self._profile_btn.configure(state="normal")
         self._refresh_profile_status()
 
+    def _save_folder(self, entry: ctk.CTkEntry, setting_key: str) -> None:
+        """Use a folder that was typed or pasted. Windows copies paths in quotes."""
+        folder = entry.get().strip().strip('"')
+        if not folder:
+            folder = getattr(self.settings, setting_key)  # Put the old one back
+        if folder != entry.get():
+            entry.delete(0, "end")
+            entry.insert(0, folder)
+        if folder != getattr(self.settings, setting_key):
+            setattr(self.settings, setting_key, folder)
+            self._notify_changed()
+
     def _browse_folder(self, entry: ctk.CTkEntry, setting_key: str) -> None:
         """Open folder browser dialog."""
         folder = filedialog.askdirectory(
@@ -275,7 +289,7 @@ class SettingsPanel(ctk.CTkFrame):
         return f"{megabits} Mbit/s" if megabits else "None"
 
     def _on_limit_changed(self, text: str) -> None:
-        """Handle a new speed limit. It applies from the next download."""
+        """Handle a new speed limit."""
         self.settings.speed_limit = int(text.split()[0]) if text != "None" else 0
         self._notify_changed()
 
