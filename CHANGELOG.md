@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **Speed limit** in Settings and `--limit` on the command line, so that a download leaves bandwidth for other devices
 - **Whole courses**: Detect Videos recognises a menu of lessons on most course sites, opens folded chapters and visits every lesson. It can also count through numbered lesson addresses
 - **Lists of videos**: Detect Videos opens every video on a page that only links to them, such as a Patreon collection
 - **Lesson names and numbers**: files from a course are named after their lessons and numbered in order
@@ -24,6 +25,9 @@
 - **Default save folder** set to the current user's `Videos` folder
 
 ### Changed
+- Downloads use 4 connections instead of 16, or 16 instead of 32 in Fast mode, which leaves more for other devices
+- Speeds are shown in Mbit/s
+- Videos for a network drive are put together on this computer and copied across once
 - The Windows app includes the stable ffmpeg 9.1 instead of a nightly build
 - The Windows build includes the files playwright-stealth needs and no longer compresses the bundled yt-dlp, which could damage it
 - `browser-cookie3` and `cryptography` are no longer needed

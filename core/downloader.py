@@ -21,11 +21,13 @@ from .commands import (
 )
 from .media import (
     DownloadResult, missing_tools, mux_streams, probe_media, remux_to_mp4_if_safe,
-    verify_download,
+    verify_download, unique_path,
 )
 from .playlist import fetch_playlist, find_master, is_master
 from .stream_detect import stream_key
-from .runtime import child_env, get_ytdlp_command, kill_tree, new_group_flags, no_window_flags
+from .runtime import (
+    child_env, get_ytdlp_command, is_network_path, kill_tree, local_temp_folder, new_group_flags, no_window_flags,
+)
 
 
 # Errors that logging in might fix
@@ -42,6 +44,12 @@ class _NullConsole:
 # Packaged GUI builds have no stdout, and rich loads modules with names that
 # PyInstaller struggles to bundle as soon as it prints something
 console = Console() if sys.stdout is not None else _NullConsole()
+
+
+def format_speed(bytes_per_second: float) -> str:
+    """Speed in Mbit/s, the unit broadband is sold and measured in."""
+    megabits = bytes_per_second * 8 / 1_000_000
+    return f"{megabits:.0f} Mbit/s" if megabits >= 10 else f"{megabits:.1f} Mbit/s"
 
 
 class ProgressParser:
@@ -134,7 +142,7 @@ class ProgressParser:
                 return 0.0  # "NA" when yt-dlp doesn't know
 
         done, total, estimate, fragment, fragments = (number(f) for f in fields[:5])
-        speed, eta = fields[5].strip(), fields[6].strip()
+        speed, eta = number(fields[5]), fields[6].strip()
 
         if total:
             percent = done / total * 100
@@ -145,7 +153,7 @@ class ProgressParser:
         else:
             percent = 0.0
 
-        self.speed = speed if speed[:1].isdigit() else ""
+        self.speed = format_speed(speed) if speed else ""
         self.eta = eta if eta[:1].isdigit() else ""
         self._set_percent(percent)
         return True
@@ -442,7 +450,7 @@ class VimeoDownloader:
     def download(self, output_path: str = ".", use_aria2: bool = False,
                  dry_run: bool = False, fast: bool = False, filename: str = None,
                  show_progress: bool = True, quality: str = QUALITY_BEST,
-                 max_height: Optional[int] = None) -> bool:
+                 max_height: Optional[int] = None, speed_limit: Optional[float] = None) -> bool:
         """Execute the download for the command line."""
 
         if not self.command_builder:
@@ -450,7 +458,7 @@ class VimeoDownloader:
             return False
 
         options = dict(output_path=output_path, use_aria2=use_aria2, fast=fast,
-                       filename=filename, quality=quality, max_height=max_height)
+                       filename=filename, quality=quality, max_height=max_height, speed_limit=speed_limit)
 
         if dry_run:
             console.print("\n[cyan]Command that would be executed:[/cyan]")
@@ -532,6 +540,10 @@ class VimeoDownloader:
         if filename:
             filename = self._free_name(output_path, filename)
 
+        if is_network_path(output_path):
+            # Working there would send everything across the network several times
+            options["temp_path"] = str(local_temp_folder())
+
         with self._cookies_file() as cookies_file:
             self.command_builder.cookies_file = cookies_file
             try:
@@ -574,7 +586,8 @@ class VimeoDownloader:
                                 on_progress, on_line, options: dict) -> DownloadResult:
         """Download the video and audio streams separately, then mux them."""
         builder = self.command_builder
-        work_dir = Path(output_path) / ".downloading" / uuid.uuid4().hex[:8]
+        temp_path = options.pop("temp_path", None)
+        work_dir = Path(temp_path or Path(output_path) / ".downloading") / uuid.uuid4().hex[:8]
 
         def scaled(start: float, end: float):
             if not on_progress:
@@ -598,7 +611,11 @@ class VimeoDownloader:
         if on_progress:
             on_progress(100.0, "", "", "Merging audio and video...")
         stem = Path(output_path) / (safe_filename(filename) if filename else builder.default_basename())
-        result = mux_streams(video.path, audio.path, stem)
+        result = mux_streams(video.path, audio.path, work_dir / stem.name if temp_path else stem)
+        if result.ok and temp_path:
+            target = unique_path(stem.with_name(Path(result.path).name))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            result.path = shutil.move(result.path, str(target))
         if result.ok:
             shutil.rmtree(work_dir, ignore_errors=True)
         else:

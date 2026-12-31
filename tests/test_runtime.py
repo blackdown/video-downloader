@@ -1,5 +1,6 @@
 """Packaged-app and macOS behaviour, simulated so it can be tested anywhere."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -123,3 +124,24 @@ def test_gui_logging_without_stdout(tmp_path, monkeypatch):
     log = tmp_path / "app.log"
     setup_logging(str(log)).info("hello")
     assert "hello" in log.read_text()
+
+
+def test_network_folders():
+    mounts = [("/", "apfs"), ("/Volumes/Media Store", "smbfs"), ("/Volumes/USB", "exfat")]
+    assert runtime._is_remote_mount("/Volumes/Media Store/Video", mounts)
+    assert not runtime._is_remote_mount("/Volumes/USB/Video", mounts)
+    assert not runtime._is_remote_mount("/Volumes/Media Store 2", mounts)
+
+
+def test_this_computer_is_not_a_network_folder(tmp_path):
+    assert not runtime.is_network_path(tmp_path)
+    if os.name == "nt":
+        assert runtime.is_network_path(r"\\nas\video")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the macOS mount list")
+def test_macos_mount_list_can_be_read():
+    import re
+    import subprocess
+    output = subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
+    assert ("/", "apfs") in re.findall(r"^.+? on (.+) \((\w+)", output, re.MULTILINE)

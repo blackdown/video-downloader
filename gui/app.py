@@ -39,7 +39,7 @@ class MainWindow(ctk.CTk):
 
         # Set up window
         self.title("Video Downloader")
-        self.geometry("900x680")  # Fixed size - DPI scaling breaks saved sizes
+        self.geometry("900x720")  # Fixed size - DPI scaling breaks saved sizes
         self.minsize(700, 400)
 
         # Set appearance

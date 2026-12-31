@@ -9,6 +9,9 @@ from typing import Callable
 from ..models.settings import AppSettings
 
 
+SPEED_LIMITS = (0, 5, 10, 20, 30, 50, 75, 100, 200, 500)  # Mbit/s
+
+
 class SettingsPanel(ctk.CTkFrame):
     """
     Settings panel with output folder, quality, and download options.
@@ -129,11 +132,23 @@ class SettingsPanel(ctk.CTkFrame):
         self._fast_var = ctk.BooleanVar()
         fast_check = ctk.CTkCheckBox(
             self,
-            text="Fast mode (32 fragments)",
+            text="Fast mode (more connections)",
             variable=self._fast_var,
             command=self._on_option_changed,
         )
         fast_check.grid(row=row + 1, column=0, sticky="w", pady=2)
+
+        limit_frame = ctk.CTkFrame(self, fg_color="transparent")
+        limit_frame.grid(row=row + 2, column=0, sticky="w", pady=(4, 2))
+        ctk.CTkLabel(limit_frame, text="Speed limit:").pack(side="left", padx=(0, 8))
+        self._limit_menu = ctk.CTkOptionMenu(
+            limit_frame,
+            values=[self._limit_text(n) for n in SPEED_LIMITS],
+            command=self._on_limit_changed,
+            width=120,
+            height=26,
+        )
+        self._limit_menu.pack(side="left")
 
         # Cookies section
         cookies_label = ctk.CTkLabel(
@@ -141,7 +156,7 @@ class SettingsPanel(ctk.CTkFrame):
             text="Authentication:",
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        cookies_label.grid(row=row + 2, column=0, sticky="w", pady=(12, 2))
+        cookies_label.grid(row=row + 3, column=0, sticky="w", pady=(12, 2))
 
         self._use_cookies_var = ctk.BooleanVar()
         cookies_check = ctk.CTkCheckBox(
@@ -150,7 +165,7 @@ class SettingsPanel(ctk.CTkFrame):
             variable=self._use_cookies_var,
             command=self._on_option_changed,
         )
-        cookies_check.grid(row=row + 3, column=0, sticky="w", pady=2)
+        cookies_check.grid(row=row + 4, column=0, sticky="w", pady=2)
 
     def _create_profile_section(self, row: int) -> None:
         """Create login profile section."""
@@ -255,6 +270,15 @@ class SettingsPanel(ctk.CTkFrame):
         self.settings.no_cookies = not self._use_cookies_var.get()  # Inverted
         self._notify_changed()
 
+    @staticmethod
+    def _limit_text(megabits: int) -> str:
+        return f"{megabits} Mbit/s" if megabits else "None"
+
+    def _on_limit_changed(self, text: str) -> None:
+        """Handle a new speed limit. It applies from the next download."""
+        self.settings.speed_limit = int(text.split()[0]) if text != "None" else 0
+        self._notify_changed()
+
     def _notify_changed(self) -> None:
         """Notify of settings change and save."""
         self.settings.save()
@@ -272,6 +296,7 @@ class SettingsPanel(ctk.CTkFrame):
 
         # Options
         self._fast_var.set(self.settings.fast_mode)
+        self._limit_menu.set(self._limit_text(self.settings.speed_limit))
         self._use_cookies_var.set(not self.settings.no_cookies)  # Inverted
 
     def get_settings(self) -> AppSettings:

@@ -20,7 +20,7 @@ def download_single(url: str, password: str, output: str, name: str, browser: st
                     profile: str, aria2: bool, fast: bool, dry_run: bool,
                     list_formats: bool, no_cookies: bool, no_progress: bool,
                     h264: bool = False, max_height: int = None,
-                    audio_url: str = None, referer: str = None) -> bool:
+                    audio_url: str = None, referer: str = None, limit: float = None) -> bool:
     """Download a single video. Returns True on success."""
 
     downloader = VimeoDownloader(
@@ -40,7 +40,7 @@ def download_single(url: str, password: str, output: str, name: str, browser: st
         return downloader.list_formats()
     else:
         return downloader.download(output, aria2, dry_run, fast, name, show_progress=not no_progress,
-                                   quality=QUALITY_H264 if h264 else QUALITY_BEST, max_height=max_height)
+                                   quality=QUALITY_H264 if h264 else QUALITY_BEST, max_height=max_height, speed_limit=limit)
 
 
 def load_batch_file(batch_path: str) -> list:
@@ -71,7 +71,8 @@ def load_batch_file(batch_path: str) -> list:
 @click.option('--browser', '-b', default='chrome', help='Browser to extract cookies from (chrome/firefox/edge)')
 @click.option('--profile', help='Browser profile name (e.g., "Profile 1", "Default")')
 @click.option('--aria2', is_flag=True, help='Use aria2c for faster downloads')
-@click.option('--fast', '-f', is_flag=True, help='Use maximum concurrent downloads (32 fragments)')
+@click.option('--fast', '-f', is_flag=True, help='Use more connections (16 instead of 4). Takes more bandwidth from other devices')
+@click.option('--limit', type=float, help='Most bandwidth to use, in Mbit/s')
 @click.option('--dry-run', is_flag=True, help='Show command without executing')
 @click.option('--list-formats', '-F', is_flag=True, help='List available formats without downloading')
 @click.option('--no-cookies', is_flag=True, help='Skip cookie extraction (for direct m3u8 URLs or public videos)')
@@ -81,7 +82,7 @@ def load_batch_file(batch_path: str) -> list:
 @click.option('--audio-url', help='Separate audio stream to mux with a video-only URL')
 @click.option('--referer', help='Page the video is embedded on (sent as the HTTP Referer)')
 def main(url, batch_file, password, output, name, browser, profile, aria2, fast, dry_run, list_formats,
-         no_cookies, no_progress, h264, max_height, audio_url, referer):
+         no_cookies, no_progress, h264, max_height, audio_url, referer, limit):
     """
     Download videos from Vimeo, YouTube, Kinescope, GetCourse, or direct m3u8 streams.
 
@@ -130,7 +131,7 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
             success = download_single(
                 batch_url, password, output, None, browser, profile,
                 aria2, fast, dry_run, list_formats, no_cookies, no_progress,
-                h264, max_height, None, referer
+                h264, max_height, None, referer, limit
             )
 
             if success:
@@ -154,7 +155,7 @@ def main(url, batch_file, password, output, name, browser, profile, aria2, fast,
         success = download_single(
             url, password, output, name, browser, profile,
             aria2, fast, dry_run, list_formats, no_cookies, no_progress,
-            h264, max_height, audio_url, referer
+            h264, max_height, audio_url, referer, limit
         )
         if not success:
             sys.exit(1)

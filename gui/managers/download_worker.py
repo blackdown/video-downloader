@@ -221,6 +221,7 @@ class DownloadWorker:
             use_aria2=self.settings.use_aria2,
             fast=self.settings.fast_mode,
             quality=QUALITY_H264 if self.settings.prefer_h264 else QUALITY_BEST,
+            speed_limit=self.settings.speed_limit or None,
             max_height=1080 if self.settings.quality_cap_1080p else None,
             on_progress=on_progress,
             on_line=on_line,

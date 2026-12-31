@@ -6,10 +6,12 @@ environment for child processes and where settings and logs are kept.
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -151,3 +153,41 @@ def log_path() -> Path:
 def default_output_folder() -> Path:
     """The user's video folder, which macOS calls Movies."""
     return Path.home() / ("Movies" if is_macos() else "Videos")
+
+
+def is_network_path(path) -> bool:
+    """Whether a folder is on another machine, such as a NAS. False if it can't be told."""
+    path = os.path.abspath(path)
+    try:
+        if os.name == "nt":
+            if path.startswith("\\\\"):
+                return True
+            import ctypes
+            return ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(path)[0] + "\\") == 4  # DRIVE_REMOTE
+        if is_macos():
+            output = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=5).stdout
+            mounts = re.findall(r"^.+? on (.+) \((\w+)", output, re.MULTILINE)
+        else:
+            with open("/proc/mounts", encoding="utf-8") as f:
+                mounts = [(line.split()[1].replace("\\040", " "), line.split()[2]) for line in f]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+    return _is_remote_mount(os.path.realpath(path), mounts)
+
+
+def _is_remote_mount(path: str, mounts) -> bool:
+    """mounts is a list of (folder, filesystem type)."""
+    holding = [(folder, kind) for folder, kind in mounts
+               if path == folder or path.startswith(folder.rstrip("/") + "/")]
+    if not holding:
+        return False
+    kind = max(holding, key=lambda mount: len(mount[0]))[1]
+    return kind in ("smbfs", "cifs", "smb3", "nfs", "nfs4", "afpfs", "webdav", "davfs", "fuse.sshfs", "fuse.rclone")
+
+
+def local_temp_folder() -> Path:
+    """Somewhere on this computer for unfinished downloads. The same each time, so they can resume."""
+    user = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    folder = Path(tempfile.gettempdir()) / f"VideoDownloader{user}"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder

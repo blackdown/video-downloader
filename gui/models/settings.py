@@ -19,6 +19,7 @@ class AppSettings:
     quality_cap_1080p: bool = False
     prefer_h264: bool = False  # H.264 + AAC in MP4 rather than the highest resolution
     fast_mode: bool = False
+    speed_limit: int = 0  # Mbit/s, or 0 for none
     use_aria2: bool = False
     no_cookies: bool = False
     browser: str = "chrome"

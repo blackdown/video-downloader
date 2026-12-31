@@ -88,6 +88,26 @@ def test_template_progress_with_unknown_values():
     assert (parser.percent, parser.speed, parser.eta) == (50.0, "", "")
 
 
+def test_speed_is_in_megabits():
+    parser = ProgressParser()
+    parser.parse_line(PROGRESS_PREFIX + "1|2|NA|5|10|5000000.0|00:10|a")
+    assert parser.speed == "40 Mbit/s"
+    parser.parse_line(PROGRESS_PREFIX + "1|2|NA|5|10|250000|00:10|a")
+    assert parser.speed == "2.0 Mbit/s"
+
+
+@pytest.mark.parametrize("options, connections, rate", [
+    ({}, "4", None), ({"fast": True}, "16", None),
+    # A limit applies to each connection, so there must only be one
+    ({"speed_limit": 20}, "1", "2500000"), ({"speed_limit": 20, "fast": True}, "1", "2500000"),
+])
+def test_share_of_the_connection(options, connections, rate):
+    builder = CommandBuilder("1", None, VimeoType.PUBLIC)
+    cmd = builder.build_ytdlp_command(**options)
+    assert cmd[cmd.index("-N") + 1] == connections
+    assert (cmd[cmd.index("--limit-rate") + 1] if "--limit-rate" in cmd else None) == rate
+
+
 def test_unrelated_master_is_not_used(monkeypatch):
     """A master next door only counts if it lists the rendition we were given."""
     master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",URI="a.m3u8"\n'

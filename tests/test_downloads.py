@@ -1,11 +1,14 @@
 """End to end downloads from the local test server."""
 
+import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
+import core.downloader as downloader
 import core.media as media
 from core.commands import CommandBuilder
 from core.downloader import VimeoDownloader
@@ -164,3 +167,28 @@ def test_gui_queue_reports_checked_result(server, tmp_path, monkeypatch):
     assert silent.status == QueueStatus.COMPLETED and "No audio" in silent.warning and silent.is_video_only
     assert broken.status == QueueStatus.ERROR and "fragment" in broken.error_message
     assert len(files(out)) == 2
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_network_folder_only_gets_the_finished_file(server, tmp_path, monkeypatch, separate):
+    share, local = tmp_path / "share", tmp_path / "local"
+    share.mkdir()
+    local.mkdir()
+    monkeypatch.setattr(downloader, "is_network_path", lambda path: True)
+    monkeypatch.setattr(downloader, "local_temp_folder", lambda: local)
+    if separate:
+        result = fetch(f"{server}/orphan/deep/video/index.m3u8", share, "Lesson 1.2", audio_url=f"{server}/audio/index.m3u8")
+    else:
+        result = fetch(f"{server}/master.m3u8", share, "Lesson 1.2")
+    assert result.ok and result.has_audio, result.error
+    assert result.path == str(share / "Lesson 1.2.mp4")
+    assert [p.name for p in share.iterdir()] == ["Lesson 1.2.mp4"] and not list(local.iterdir())
+
+
+def test_speed_limit_is_kept(server, tmp_path):
+    size = fetch(f"{server}/clip.mp4", tmp_path, "free").path
+    size = os.path.getsize(size)
+    start = time.time()
+    # Slow enough to take about three seconds
+    assert fetch(f"{server}/master.m3u8", tmp_path, "limited", speed_limit=size * 8 / 3 / 1_000_000).ok
+    assert time.time() - start > 2.5

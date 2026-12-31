@@ -87,6 +87,12 @@ This works for any site where the video URL isn't visible in the page source.
 | **Clear Done** | Remove completed/error/cancelled items |
 | **Open Folder** | Open the output folder in Explorer |
 
+### Sharing the Connection
+
+A download uses all the bandwidth it can get. To leave some for everything else in the building, choose a **Speed limit** in Settings: about half to two thirds of your line speed is a good start. It applies from the next download, and speeds are shown in Mbit/s so they can be compared with a speed test. **Fast mode** opens more connections, which takes a bigger share from other devices. It has no effect when there is a limit.
+
+If the output folder is on a network drive, videos are put together on this computer and copied across once at the end.
+
 ### Batch Files
 
 Click **Batch File** to load a `.txt` file with one URL per line. Lines starting with `#` are ignored.
@@ -109,7 +115,8 @@ python video_dl.py "URL" [OPTIONS]
   -b, --browser TEXT     Browser for cookies (chrome/firefox/edge)
   --profile TEXT         Browser profile name (e.g. "Profile 1")
   --aria2                Use aria2c for faster downloads
-  -f, --fast             32 concurrent fragments instead of 16
+  -f, --fast             16 connections instead of 4
+  --limit MBITS          Most bandwidth to use, in Mbit/s
   --dry-run              Print command without running it
   -F, --list-formats     List available formats
   --no-cookies           Skip cookie extraction

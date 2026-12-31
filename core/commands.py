@@ -20,11 +20,16 @@ PROGRESS_TEMPLATE = "download:" + PROGRESS_PREFIX + "|".join([
     "%(progress.total_bytes_estimate)s",
     "%(progress.fragment_index)s",
     "%(progress.fragment_count)s",
-    "%(progress._speed_str)s",
+    "%(progress.speed)s",
     "%(progress._eta_str)s",
     "%(info.format_id)s",
 ])
 RESULT_TEMPLATE = "after_move:" + RESULT_PREFIX + "%(.{filepath,duration,format_id})j"
+
+# Pieces of a video fetched at once. A router shares a full line out by connection,
+# so each extra one takes bandwidth from everything else in the building.
+CONNECTIONS = 4
+FAST_CONNECTIONS = 16
 
 QUALITY_BEST = "best"   # Highest resolution, whatever the codec
 QUALITY_H264 = "h264"   # H.264 + AAC first, for editing and media servers
@@ -116,7 +121,9 @@ class CommandBuilder:
     def build_ytdlp_command(self, output_path: str = ".", use_aria2: bool = False, fast: bool = False,
                             filename: str = None, quality: str = QUALITY_BEST,
                             max_height: Optional[int] = None, machine_progress: bool = True,
-                            url: Optional[str] = None, audio_only: bool = False) -> List[str]:
+                            url: Optional[str] = None, audio_only: bool = False,
+                            speed_limit: Optional[float] = None,
+                            temp_path: Optional[str] = None) -> List[str]:
         """
         Build yt-dlp command with appropriate flags.
 
@@ -126,9 +133,13 @@ class CommandBuilder:
             machine_progress: Print progress for ProgressParser instead of for people
             url: Download this instead of the detected URL (used for a separate audio stream)
             audio_only: Fetch the best audio only
+            speed_limit: Most bandwidth to use, in Mbit/s
+            temp_path: Folder for unfinished files, instead of one in output_path
         """
+        # yt-dlp applies its limit to each connection, so a limit needs just the one
+        connections = 1 if speed_limit else FAST_CONNECTIONS if fast else CONNECTIONS
         cmd = get_ytdlp_command() + [
-            "-N", "32" if fast else "16",  # Parallel fragments
+            "-N", str(connections),
             "--no-quiet",      # --print would otherwise hide errors and merge messages
             "--progress",      # Ensure progress bar shows
             "--newline",       # Output progress on new lines (cleaner)
@@ -144,6 +155,8 @@ class CommandBuilder:
             "--no-playlist", "--playlist-items", "1",
             "--print", RESULT_TEMPLATE,
         ]
+        if speed_limit:
+            cmd += ["--limit-rate", str(round(speed_limit * 1_000_000 / 8))]
         if machine_progress:
             cmd += ["--progress-template", PROGRESS_TEMPLATE]
 
@@ -168,7 +181,7 @@ class CommandBuilder:
         if use_aria2:
             cmd += [
                 "--downloader", "aria2c",
-                "--downloader-args", "aria2c:-x 16 -s 16 -k 1M"
+                "--downloader-args", f"aria2c:-x {connections} -s {connections} -j {connections} -k 1M"
             ]
         else:
             # Native downloader works for both regular videos and HLS streams
@@ -177,7 +190,7 @@ class CommandBuilder:
 
         # Temp/part files go in a subfolder of the output folder. yt-dlp ignores
         # --paths when -o is absolute, so the folder must not be part of -o.
-        cmd += ["--paths", f"home:{output_path}", "--paths", "temp:.downloading"]
+        cmd += ["--paths", f"home:{output_path}", "--paths", f"temp:{temp_path or '.downloading'}"]
 
         if filename:
             # % starts a yt-dlp template field, so escape it
