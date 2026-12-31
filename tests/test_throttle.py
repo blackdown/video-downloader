@@ -12,7 +12,7 @@ import pytest
 
 import core.downloader as downloader
 from core.downloader import VimeoDownloader
-from core.throttle import SpeedLimiter
+from core.throttle import BUFFER_SECONDS, CATCH_UP_SECONDS, SpeedLimiter
 
 SIZE = 1_500_000
 
@@ -52,14 +52,21 @@ def get(limiter, url):
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30).read()
 
 
-def test_limit_is_kept_without_bursts(source):
-    with SpeedLimiter(4) as limiter:  # 500 kB/s, so three seconds
+@pytest.mark.parametrize("oversleep", [0, 0.06, 0.2])
+def test_limit_is_kept_without_bursts(source, monkeypatch, oversleep):
+    sleep = time.sleep
+    monkeypatch.setattr("core.throttle.time.sleep", lambda seconds: sleep(seconds + oversleep))
+    rate = 500_000  # 4 Mbit/s, so three seconds
+    with SpeedLimiter(4) as limiter:
         start = time.monotonic()
         assert len(get(limiter, source.url)) == SIZE
-        assert 2.5 < time.monotonic() - start < 4.5
-    # The first quarter second also fills buffers. After that, no more than twice the limit.
-    later = [source.sent[t] for t in sorted(source.sent)[2:]]
-    assert max(later) < 2 * 125_000 + 5000, later
+        assert time.monotonic() - start > 2.5
+    # Over any second: the limit, plus catching up after a stall, plus what the
+    # connection holds in its buffers. A burst would be the whole file at once.
+    allowed = rate * (1 + CATCH_UP_SECONDS + BUFFER_SECONDS) + 50_000
+    quarters = [source.sent[t] for t in range(min(source.sent), max(source.sent) + 1)]
+    seconds = [sum(quarters[i:i + 4]) for i in range(len(quarters))]
+    assert max(seconds) < allowed < SIZE / 2, f"{quarters} is over {allowed}"
 
 
 def test_full_speed_when_the_computer_oversleeps(source, monkeypatch):
