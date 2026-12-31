@@ -21,6 +21,7 @@ from urllib.request import getproxies
 
 CHUNK = 8192
 BUFFER_SECONDS = 0.15  # Data in flight, so the most that can arrive at once
+CATCH_UP_SECONDS = 0.15  # Computers often sleep for longer than they are asked to
 
 
 def can_throttle() -> bool:
@@ -83,8 +84,8 @@ class SpeedLimiter:
         """Hold back until these bytes are due, counting every connection together."""
         with self._lock:
             now = time.monotonic()
-            # Time lost to pauses isn't made up for later, as that would be a burst
-            self._due = max(self._due, now - 0.02) + size / self._rate
+            # Longer pauses aren't made up for later, as that would be a burst
+            self._due = max(self._due, now - CATCH_UP_SECONDS) + size / self._rate
             delay = self._due - now
         if delay > 0:
             time.sleep(delay)

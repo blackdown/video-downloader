@@ -62,6 +62,15 @@ def test_limit_is_kept_without_bursts(source):
     assert max(later) < 2 * 125_000 + 5000, later
 
 
+def test_full_speed_when_the_computer_oversleeps(source, monkeypatch):
+    sleep = time.sleep
+    monkeypatch.setattr("core.throttle.time.sleep", lambda seconds: sleep(seconds + 0.06))
+    with SpeedLimiter(4) as limiter:
+        start = time.monotonic()
+        get(limiter, source.url)
+        assert 2.5 < time.monotonic() - start < 4
+
+
 def test_limit_covers_all_connections_together(source):
     with SpeedLimiter(16) as limiter:  # 2 MB/s for 3 MB
         start = time.monotonic()
